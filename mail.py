@@ -1,12 +1,10 @@
 """
 mail.py — работа с почтой (IMAP/SMTP).
 
-  • fetch_incoming()       — забирает письма владельца и доверенных адресов, отбрасывает письма забаненных;
-  • delete_messages()      — удаляет письма по UID (после подтверждённой отправки ответа — «двухфазная» обработка);
-  • send_reply()           — ответ внешнему пользователю по SMTP;
+  • fetch_incoming()        — забирает письма владельца и доверенных адресов, отбрасывает забаненных;
+  • delete_messages()       — удаляет письма по UID (после успешной отправки ответа);
+  • send_reply()            — ответ внешнему пользователю по SMTP;
   • append_reply_to_inbox() — ответ владельцу кладётся прямо в его INBOX.
-
-Защита от почтовых петель: автоответы, bounce-письма и собственные ответы туннеля пропускаются.
 """
 
 from __future__ import annotations
@@ -19,8 +17,10 @@ import smtplib
 from contextlib import contextmanager
 from datetime import datetime
 from email.header import decode_header
+from email.message import Message
 from email.mime.text import MIMEText
 from email.utils import formatdate, make_msgid, parseaddr
+from typing import Any, Iterator
 
 from settings import IMAP_PORT, IMAP_SERVER, MAIL_PASS, MAIL_USER, SMTP_PORT, SMTP_SERVER
 
@@ -29,20 +29,16 @@ logger = logging.getLogger("mail")
 OWNER = MAIL_USER.lower()
 TUNNEL_HEADER = "X-Email-Tunnel-Type"
 
-# UID писем, которые точно не нужно разбирать повторно (свои ответы, автоответы, bounce)
 _ignored_uids: set[int] = set()
 
 
-def decode_mime_str(s) -> str:
-    if not s:
+def _decode(value: Any) -> str:
+    if not value:
         return ""
-    decoded = ""
-    for part, charset in decode_header(str(s)):
-        if isinstance(part, bytes):
-            decoded += part.decode(charset or "utf-8", errors="ignore")
-        else:
-            decoded += part
-    return decoded
+    parts: list[str] = []
+    for chunk, charset in decode_header(str(value)):
+        parts.append(chunk.decode(charset or "utf-8", errors="ignore") if isinstance(chunk, bytes) else chunk)
+    return "".join(parts)
 
 
 def _strip_html(html_text: str) -> str:
@@ -53,95 +49,79 @@ def _strip_html(html_text: str) -> str:
     return re.sub(r"\n\s*\n+", "\n\n", text).strip()
 
 
-def get_body_and_images(msg) -> tuple[str, list[dict]]:
-    """(текст письма, список изображений {filename, mime_type, data})."""
+def _parse_body(msg: Message) -> tuple[str, list[dict[str, Any]]]:
     plain_parts: list[str] = []
     html_parts: list[str] = []
-    images: list[dict] = []
+    images: list[dict[str, Any]] = []
 
-    parts = msg.walk() if msg.is_multipart() else [msg]
-    for part in parts:
-        content_type = part.get_content_type()
+    for part in msg.walk() if msg.is_multipart() else [msg]:
+        ctype = part.get_content_type()
         disposition = str(part.get("Content-Disposition", ""))
+        payload = part.get_payload(decode=True)
+        if not isinstance(payload, bytes):
+            continue
 
-        if content_type in ("text/plain", "text/html") and "attachment" not in disposition:
-            payload = part.get_payload(decode=True)
-            if payload:
-                charset = part.get_content_charset() or "utf-8"
-                decoded = payload.decode(charset, errors="ignore")
-                (plain_parts if content_type == "text/plain" else html_parts).append(decoded)
+        if ctype in ("text/plain", "text/html") and "attachment" not in disposition:
+            decoded = payload.decode(part.get_content_charset() or "utf-8", errors="ignore")
+            (plain_parts if ctype == "text/plain" else html_parts).append(decoded)
+        elif ctype.startswith("image/"):
+            images.append({
+                "filename": _decode(part.get_filename() or "image.jpg"),
+                "mime_type": ctype,
+                "data": payload,
+            })
 
-        elif content_type.startswith("image/"):
-            payload = part.get_payload(decode=True)
-            if payload:
-                images.append({
-                    "filename": decode_mime_str(part.get_filename() or "image.jpg"),
-                    "mime_type": content_type,
-                    "data": payload,
-                })
-
-    body = "\n".join(plain_parts).strip()
-    if not body and html_parts:
-        body = _strip_html("\n".join(html_parts))
+    body = "\n".join(plain_parts).strip() or _strip_html("\n".join(html_parts))
     return body, images
 
 
-def is_auto_generated(msg) -> bool:
-    """Свои ответы, автоответы, рассылки и уведомления о недоставке — не обрабатываем."""
-    if msg.get(TUNNEL_HEADER):
+def _is_auto(msg: Message) -> bool:
+    if msg.get(TUNNEL_HEADER) or msg.get("X-Autoreply") or msg.get("X-Autorespond"):
         return True
     auto = (msg.get("Auto-Submitted") or "").strip().lower()
     if auto and auto != "no":
         return True
     if (msg.get("Precedence") or "").strip().lower() in {"bulk", "junk", "list", "auto_reply"}:
         return True
-    if msg.get("X-Autoreply") or msg.get("X-Autorespond"):
-        return True
     if msg.get_content_type() == "multipart/report":
         return True
-    local_part = parseaddr(decode_mime_str(msg.get("From")))[1].lower().split("@")[0]
-    return local_part in {"mailer-daemon", "postmaster"}
+    local = parseaddr(_decode(msg.get("From")))[1].lower().split("@")[0]
+    return local in {"mailer-daemon", "postmaster"}
 
 
 @contextmanager
-def _imap(mailbox: str = "INBOX"):
-    imap = imaplib.IMAP4_SSL(IMAP_SERVER, IMAP_PORT, timeout=30)
+def _imap(mailbox: str = "INBOX") -> Iterator[imaplib.IMAP4_SSL]:
+    conn = imaplib.IMAP4_SSL(IMAP_SERVER, IMAP_PORT, timeout=30)
     try:
-        imap.login(MAIL_USER, MAIL_PASS)
-        imap.select(mailbox)
-        yield imap
+        conn.login(MAIL_USER, MAIL_PASS)
+        conn.select(mailbox)
+        yield conn
     finally:
         try:
-            imap.logout()
+            conn.logout()
         except Exception:  # noqa: BLE001
             pass
 
 
-def _fetch_message(imap, uid: int, headers_only: bool):
+def _fetch_msg(conn: imaplib.IMAP4_SSL, uid: int, headers_only: bool) -> Message | None:
     section = "BODY.PEEK[HEADER]" if headers_only else "BODY.PEEK[]"
-    status, data = imap.uid("FETCH", str(uid), f"({section})")
+    status, data = conn.uid("FETCH", str(uid), f"({section})")
     if status != "OK" or not data or not isinstance(data[0], tuple):
         return None
-    return email.message_from_bytes(data[0][1])
+    raw = data[0][1]
+    return email.message_from_bytes(raw) if isinstance(raw, bytes) else None
 
 
-def fetch_incoming(allowed: set[str], banned: set[str]) -> dict:
-    """
-    Возвращает {"letters": [...], "dropped": [(uid, sender), ...], "unknown": [(uid, sender, subject), ...]}.
-
-    letter: {uid, sender, subject, message_id, text, images}.
-    • письма владельца и доверенных адресов — в letters;
-    • письма забаненных — в dropped (вызывающий код удалит их и учтёт в статистике);
-    • письма незнакомых адресов — в unknown (чтобы предложить владельцу добавить).
-    """
-    allowed = {a.lower() for a in allowed}
-    banned = {b.lower() for b in banned}
-    letters: list[dict] = []
+def fetch_incoming(allowed: set[str], banned: set[str]) -> dict[str, Any]:
+    """Возвращает {'letters': [...], 'dropped': [(uid, sender)], 'unknown': [(uid, sender, subject)]}."""
+    allowed_set = {a.lower() for a in allowed}
+    banned_set = {b.lower() for b in banned}
+    letters: list[dict[str, Any]] = []
     dropped: list[tuple[int, str]] = []
     unknown: list[tuple[int, str, str]] = []
 
-    with _imap() as imap:
-        status, data = imap.uid("SEARCH", None, "ALL")
+    with _imap() as conn:
+        status, data = conn.uid("SEARCH", None, "ALL")
         if status != "OK" or not data or not data[0]:
             return {"letters": letters, "dropped": dropped, "unknown": unknown}
 
@@ -150,34 +130,33 @@ def fetch_incoming(allowed: set[str], banned: set[str]) -> dict:
             if uid in _ignored_uids:
                 continue
 
-            header = _fetch_message(imap, uid, headers_only=True)
+            header = _fetch_msg(conn, uid, headers_only=True)
             if header is None:
                 continue
-            if is_auto_generated(header):
+            if _is_auto(header):
                 _ignored_uids.add(uid)
                 continue
 
-            sender = parseaddr(decode_mime_str(header.get("From")))[1].lower()
+            sender = parseaddr(_decode(header.get("From")))[1].lower()
             if not sender:
                 continue
 
-            subject = decode_mime_str(header.get("Subject")) or ""
-
-            if sender != OWNER and sender in banned:
+            subject = _decode(header.get("Subject"))
+            if sender != OWNER and sender in banned_set:
                 dropped.append((uid, sender))
                 continue
-            if sender != OWNER and sender not in allowed:
+            if sender != OWNER and sender not in allowed_set:
                 unknown.append((uid, sender, subject[:100]))
                 continue
 
-            msg = _fetch_message(imap, uid, headers_only=False)
+            msg = _fetch_msg(conn, uid, headers_only=False)
             if msg is None:
                 continue
-            text, images = get_body_and_images(msg)
+            text, images = _parse_body(msg)
             letters.append({
                 "uid": uid,
                 "sender": sender,
-                "subject": decode_mime_str(msg.get("Subject")),
+                "subject": _decode(msg.get("Subject")),
                 "message_id": msg.get("Message-ID"),
                 "text": text,
                 "images": images,
@@ -189,13 +168,12 @@ def fetch_incoming(allowed: set[str], banned: set[str]) -> dict:
 def delete_messages(uids: list[int]) -> None:
     if not uids:
         return
-    with _imap() as imap:
-        imap.uid("STORE", ",".join(str(u) for u in uids), "+FLAGS", "(\\Deleted)")
-        imap.expunge()
+    with _imap() as conn:
+        conn.uid("STORE", ",".join(str(u) for u in uids), "+FLAGS", r"(\Deleted)")
+        conn.expunge()
 
 
 def send_reply(to_addr: str, subject: str, body_text: str, in_reply_to: str | None = None) -> None:
-    """Ответ внешнему пользователю через SMTP (strict routing: только на адрес отправителя)."""
     if not subject.lower().startswith("re:"):
         subject = f"Re: {subject}" if subject else "Ответ от нейросети"
 
@@ -217,7 +195,6 @@ def send_reply(to_addr: str, subject: str, body_text: str, in_reply_to: str | No
 
 
 def append_reply_to_inbox(subject: str, body_text: str, mailbox: str = "INBOX") -> None:
-    """Ответ владельцу кладётся прямо в его ящик с маркером «это ответ, не запрос»."""
     msg = MIMEText(body_text, "plain", "utf-8")
     msg["Subject"] = subject
     msg["From"] = MAIL_USER
@@ -225,12 +202,5 @@ def append_reply_to_inbox(subject: str, body_text: str, mailbox: str = "INBOX") 
     msg["Date"] = formatdate(localtime=True)
     msg[TUNNEL_HEADER] = "reply"
 
-    imap = imaplib.IMAP4_SSL(IMAP_SERVER, IMAP_PORT, timeout=30)
-    try:
-        imap.login(MAIL_USER, MAIL_PASS)
-        imap.append(mailbox, None, imaplib.Time2Internaldate(datetime.now().timetuple()), msg.as_bytes())
-    finally:
-        try:
-            imap.logout()
-        except Exception:  # noqa: BLE001
-            pass
+    with _imap(mailbox) as conn:
+        conn.append(mailbox, None, imaplib.Time2Internaldate(datetime.now().timetuple()), msg.as_bytes())
