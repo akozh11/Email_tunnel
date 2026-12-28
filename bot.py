@@ -1,31 +1,27 @@
 """
-bot.py — Telegram-панель владельца Email Tunnel (Simple Unified Edition).
+bot.py — единая точка входа Email Tunnel.
 
-Что внутри:
-  • Доступ только по OWNER_ID — никакого PIN-кода и лишних блокировок.
-  • Единая дизайн-система _ui(): Шапка → Разделитель → Контент → Постоянный Dock.
-  • Постоянный нижний Dock: [ 📊 Обзор ] [ 👥 Адреса ] [ ⚙️ Система ].
-  • Поиск внутри вкладки «👥 Адреса».
-  • Выровненные моноширинные графики (█ / ░ + правое выравнивание чисел {:>3}).
-  • Папка data/ открыта в «📁 Файлы».
-  • bot.py скрыт и защищён от изменений/удаления через бота.
-  • Оптимизация RAM: deque(maxlen=300) для ID сообщений, deque(maxlen=200) для логов.
+Запуск: python bot.py
+В терминал выводит ровно одну строчку: «Сервер запущен».
+Все события, ошибки и стектрейсы пишутся в data/app.log (ротация 10 МБ × 5).
 """
 
 from __future__ import annotations
 
 import ast
+import atexit
 import csv
 import html
 import io
-import json
 import logging
 import shutil
+import subprocess
+import sys
 import threading
 import time
-import zipfile
 from collections import deque
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
@@ -47,71 +43,132 @@ try:
 except Exception:  # noqa: BLE001
     gemini_mod = None
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-)
-logger = logging.getLogger("bot")
+
+def _setup_logging() -> logging.Logger:
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    for h in list(root.handlers):
+        root.removeHandler(h)
+    handler = RotatingFileHandler(
+        storage.LOG_FILE,
+        maxBytes=10 * 1024 * 1024,
+        backupCount=5,
+        encoding="utf-8",
+    )
+    handler.setFormatter(logging.Formatter(
+        "%(asctime)s | %(levelname)-7s | %(name)s | %(funcName)s:%(lineno)d | %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    ))
+    root.addHandler(handler)
+    return logging.getLogger("bot")
+
+
+logger = _setup_logging()
+
+# ──────────────────────────── Константы ────────────────────────────
 
 STARTED_AT = time.time()
 BASE_DIR = Path(__file__).resolve().parent
-BACKUP_DIR = BASE_DIR / ".backups"
-BACKUP_DIR.mkdir(exist_ok=True)
-NOTES_FILE = storage.DATA_DIR / "notes.json"
+MAIN_SCRIPT = BASE_DIR / "main.py"
 
-ALLOWED_EXTS = {".py", ".txt", ".md", ".json", ".yml", ".yaml", ".env", ".example"}
-BLOCKED_PARTS = {".venv", ".git", "__pycache__", ".backups"}
+ALLOWED_EXTS = {".py", ".txt", ".md", ".json", ".yml", ".yaml", ".env", ".example", ".log"}
+BLOCKED_PARTS = {".venv", ".git", "__pycache__"}
 PROTECTED_FILES = {"bot.py"}
 
 PENDING_POLL_SEC = 3
-CLEAR_CHAT_LOOKBACK = 100
 MAX_TRACKED_MSGS = 300
-MAX_LOGS = 200
-
 SENDERS_PAGE_SIZE = 8
 HISTORY_PAGE_SIZE = 5
-TOP_PAGE_SIZE = 8
 FILES_PAGE_SIZE = 8
 BAN_PAGE_SIZE = 8
-NOTES_PAGE_SIZE = 6
-LOGS_PAGE_SIZE = 12
-PREVIEW_LEN = 120
-DETAIL_LEN = 1800
-CODE_PREVIEW_LIMIT = 3400
+LOGS_TAIL_LINES = 25
+CODE_PREVIEW_LIMIT = 3300
 
-LINE = "────────────────────────"
-
+RULE = "━━━━━━━━━━━━━━"
 PERIODS = [("today", "Сегодня"), ("7", "7 дн"), ("30", "30 дн"), ("all", "Всё")]
 PERIOD_DAYS: dict[str, int | None] = {"today": 1, "7": 7, "30": 30, "all": None}
-STATUS_ICON = {"ok": "✅", "error": "⚠️", "blocked": "🚫"}
+STATUS_EMOJI = {"ok": "✅", "error": "⚠️"}
 
 ST_EMAIL = "waiting_email"
 ST_NOTE = "waiting_note"
 ST_EDIT_NOTE = "waiting_edit_note"
-ST_BULK_IMPORT = "waiting_bulk_import"
+ST_SEARCH = "waiting_search"
 ST_WAIT_CODE = "waiting_code"
 ST_WAIT_NEW_FILE = "waiting_new_file"
 ST_WAIT_RESET = "waiting_reset"
-ST_WAIT_SEARCH = "waiting_search"
 ST_WAIT_AI_TEST = "waiting_ai_test"
-ST_WAIT_OWNER_NOTE = "waiting_owner_note"
 
 user_states: dict[int, dict[str, Any]] = {}
 _last_bot_msg: dict[int, int] = {}
 _chat_messages: dict[int, deque[int]] = {}
-_event_logs: deque[str] = deque(maxlen=MAX_LOGS)
+
+_main_proc: subprocess.Popen[Any] | None = None
+_main_lock = threading.Lock()
 
 bot = telebot.TeleBot(TG_BOT_TOKEN, parse_mode="HTML", threaded=False)
 
 
-# ──────────────────────────── Единая дизайн-система ────────────────────────────
+# ──────────────────────────── Управление процессом main.py ────────────────────────────
+
+def _is_main_running() -> bool:
+    with _main_lock:
+        return _main_proc is not None and _main_proc.poll() is None
+
+
+def _start_main() -> tuple[bool, str]:
+    global _main_proc
+    with _main_lock:
+        if _main_proc is not None and _main_proc.poll() is None:
+            return False, f"Уже запущен (PID {_main_proc.pid})"
+        if not MAIN_SCRIPT.is_file():
+            logger.error("main_start_failed reason=file_missing path=%s", MAIN_SCRIPT)
+            return False, "Файл main.py не найден"
+        try:
+            _main_proc = subprocess.Popen(
+                [sys.executable, str(MAIN_SCRIPT)],
+                cwd=str(BASE_DIR),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            logger.info("main_process_started pid=%d", _main_proc.pid)
+            return True, f"Запущен (PID {_main_proc.pid})"
+        except Exception as e:  # noqa: BLE001
+            logger.exception("main_start_failed")
+            return False, f"Ошибка: {e}"
+
+
+def _stop_main() -> tuple[bool, str]:
+    global _main_proc
+    with _main_lock:
+        if _main_proc is None or _main_proc.poll() is not None:
+            _main_proc = None
+            return False, "Уже остановлен"
+        pid = _main_proc.pid
+        try:
+            _main_proc.terminate()
+            try:
+                _main_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                _main_proc.kill()
+                _main_proc.wait(timeout=3)
+            logger.info("main_process_stopped pid=%d", pid)
+            _main_proc = None
+            return True, f"Остановлен (PID {pid})"
+        except Exception as e:  # noqa: BLE001
+            logger.exception("main_stop_failed pid=%d", pid)
+            return False, f"Ошибка: {e}"
+
+
+atexit.register(_stop_main)
+
+
+# ──────────────────────────── Дизайн-система ────────────────────────────
 
 def _btn(text: str, data: str) -> InlineKeyboardButton:
     return InlineKeyboardButton(text=text, callback_data=data)
 
 
 def _dock() -> list[InlineKeyboardButton]:
-    """Постоянная нижняя панель — одинаковая на всех экранах."""
     return [
         _btn("📊 Обзор", "st:today"),
         _btn("👥 Адреса", "list:0"),
@@ -119,20 +176,19 @@ def _dock() -> list[InlineKeyboardButton]:
     ]
 
 
-def _ui(
+def _screen(
     icon: str,
     title: str,
-    subtitle: str = "",
+    badge: str = "",
     body: str = "",
     rows: list[list[InlineKeyboardButton]] | None = None,
     with_dock: bool = True,
-    banner: str = "",
+    toast: str = "",
 ) -> tuple[str, InlineKeyboardMarkup]:
-    """Единственный конструктор экранов — гарантирует одинаковый стиль везде."""
-    head = f"{icon} <b>{title}</b>" + (f"  ·  <i>{subtitle}</i>" if subtitle else "")
-    parts = [head, LINE]
-    if banner:
-        parts.append(banner)
+    head = f"{icon} <b>{title}</b>" + (f"  <code>{html.escape(badge)}</code>" if badge else "")
+    parts = [head, RULE]
+    if toast:
+        parts.append(f"<blockquote>{toast}</blockquote>")
     if body:
         parts.append(body)
     kb_rows = list(rows or [])
@@ -142,68 +198,23 @@ def _ui(
 
 
 def _bar_chart(series: list[tuple[str, int]], width: int = 10) -> str:
-    """Строго выровненная моноширинная шкала (█ / ░ + правое выравнивание числа)."""
     peak = max((n for _, n in series), default=0)
-    lines: list[str] = []
+    lines = []
     for day_str, n in series:
         label = date.fromisoformat(day_str).strftime("%d.%m")
         filled = round(n / peak * width) if peak else 0
         if n and filled == 0:
             filled = 1
-        bar = "█" * filled + "░" * (width - filled)
-        lines.append(f"{label} │ {bar} │ {n:>3}")
+        lines.append(f"{label} │ {'█' * filled}{'░' * (width - filled)} │ {n:>3}")
     return "<pre>" + "\n".join(lines) + "</pre>"
 
 
-def _hours_chart(hours: list[int], width: int = 10) -> str:
-    """Строго выровненный график активности по 2-часовым интервалам."""
-    buckets = [
-        (h, (hours[h] if h < len(hours) else 0) + (hours[h + 1] if h + 1 < len(hours) else 0))
-        for h in range(0, 24, 2)
-    ]
-    peak = max((v for _, v in buckets), default=0)
-    lines: list[str] = []
-    for h, val in buckets:
-        filled = round(val / peak * width) if peak else 0
-        if val and filled == 0:
-            filled = 1
-        bar = "█" * filled + "░" * (width - filled)
-        lines.append(f"{h:02d}–{h + 2:02d} │ {bar} │ {val:>3}")
-    return "<pre>" + "\n".join(lines) + "</pre>"
-
-
-# ──────────────────────────── Лог событий и заметки ────────────────────────────
-
-def _log_event(icon: str, text: str) -> None:
-    ts = datetime.now().strftime("%H:%M:%S")
-    _event_logs.appendleft(f"{ts} {icon} {text}")
-
-
-def _load_notes() -> list[dict[str, str]]:
-    if not NOTES_FILE.is_file():
-        return []
-    try:
-        data = json.loads(NOTES_FILE.read_text(encoding="utf-8"))
-        return data if isinstance(data, list) else []
-    except (OSError, json.JSONDecodeError):
-        return []
-
-
-def _save_notes(notes: list[dict[str, str]]) -> None:
-    tmp = NOTES_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(notes, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(NOTES_FILE)
-
-
-# ──────────────────────────── Сообщения и очистка чата ────────────────────────────
+# ──────────────────────────── Сообщения ────────────────────────────
 
 def _track_msg(chat_id: int, message_id: int | None) -> None:
     if not message_id:
         return
-    dq = _chat_messages.get(chat_id)
-    if dq is None:
-        dq = deque(maxlen=MAX_TRACKED_MSGS)
-        _chat_messages[chat_id] = dq
+    dq = _chat_messages.setdefault(chat_id, deque(maxlen=MAX_TRACKED_MSGS))
     if message_id not in dq:
         dq.append(message_id)
 
@@ -215,81 +226,41 @@ def _delete_msg(chat_id: int, message_id: int | None) -> None:
         bot.delete_message(chat_id, message_id)
     except ApiTelegramException:
         pass
-    dq = _chat_messages.get(chat_id)
-    if dq and message_id in dq:
-        try:
-            dq.remove(message_id)
-        except ValueError:
-            pass
-
-
-def _clear_chat(chat_id: int, upto_message_id: int) -> None:
-    dq = _chat_messages.pop(chat_id, None)
-    ids = set(dq) if dq else set()
-    start_id = max(1, upto_message_id - CLEAR_CHAT_LOOKBACK)
-    ids.update(range(start_id, upto_message_id + 1))
-
-    for msg_id in sorted(ids, reverse=True):
-        try:
-            bot.delete_message(chat_id, msg_id)
-        except ApiTelegramException:
-            pass
-    _last_bot_msg.pop(chat_id, None)
 
 
 def _send_clean(chat_id: int, text: str, kb: InlineKeyboardMarkup | None = None) -> Message:
-    prev_id = _last_bot_msg.pop(chat_id, None)
-    _delete_msg(chat_id, prev_id)
+    _delete_msg(chat_id, _last_bot_msg.pop(chat_id, None))
     msg = bot.send_message(chat_id, text, reply_markup=kb)
     _last_bot_msg[chat_id] = msg.message_id
     _track_msg(chat_id, msg.message_id)
     return msg
 
 
-def _edit(
-    call: CallbackQuery,
-    text: str,
-    kb: InlineKeyboardMarkup,
-    answer_text: str | None = None,
-    show_alert: bool = False,
-) -> None:
-    chat_id = call.message.chat.id
-    msg_id = call.message.message_id
-    prev_id = _last_bot_msg.get(chat_id)
-    if prev_id and prev_id != msg_id:
-        _delete_msg(chat_id, prev_id)
+def _edit(call: CallbackQuery, text: str, kb: InlineKeyboardMarkup, answer_text: str | None = None, show_alert: bool = False) -> None:
+    chat_id, msg_id = call.message.chat.id, call.message.message_id
     _last_bot_msg[chat_id] = msg_id
     _track_msg(chat_id, msg_id)
     try:
         bot.edit_message_text(text, chat_id=chat_id, message_id=msg_id, reply_markup=kb)
     except ApiTelegramException as e:
         if "message is not modified" not in str(e):
-            _delete_msg(chat_id, msg_id)
-            sent = bot.send_message(chat_id, text, reply_markup=kb)
-            _last_bot_msg[chat_id] = sent.message_id
-            _track_msg(chat_id, sent.message_id)
+            _send_clean(chat_id, text, kb)
     bot.answer_callback_query(call.id, text=answer_text, show_alert=show_alert)
 
 
-# ──────────────────────────── Проверка владельца ────────────────────────────
+# ──────────────────────────── Утилиты ────────────────────────────
 
 def is_owner(obj: Message | CallbackQuery) -> bool:
     return obj.from_user is not None and obj.from_user.id == OWNER_ID
 
 
 def _owner_in_state(state: str):
-    return lambda m: is_owner(m) and get_state(m.from_user.id).get("state") == state
+    return lambda m: is_owner(m) and user_states.get(m.from_user.id, {}).get("state") == state
 
 
-def _cb(prefix_or_exact: str, exact: bool = False):
-    def check(c: CallbackQuery) -> bool:
-        if not is_owner(c):
-            return False
-        return c.data == prefix_or_exact if exact else (c.data or "").startswith(prefix_or_exact)
-    return check
+def _cb(prefix: str, exact: bool = False):
+    return lambda c: is_owner(c) and (c.data == prefix if exact else (c.data or "").startswith(prefix))
 
-
-# ──────────────────────────── Вспомогательное ────────────────────────────
 
 def _fmt_ts(ts: str) -> str:
     try:
@@ -311,45 +282,12 @@ def _fmt_uptime(seconds: float) -> str:
     d, s = divmod(s, 86400)
     h, s = divmod(s, 3600)
     m, s = divmod(s, 60)
-    parts = []
-    if d:
-        parts.append(f"{d}d")
-    if h or d:
-        parts.append(f"{h}h")
-    parts.append(f"{m}m {s}s")
-    return " ".join(parts)
+    return f"{d}d {h}h {m}m" if d else (f"{h}h {m}m" if h else f"{m}m {s}s")
 
 
-def _dir_size(path: Path) -> int:
-    if not path.is_dir():
-        return 0
-    return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
-
-
-def _shorten(text: str, limit: int = PREVIEW_LEN) -> str:
+def _shorten(text: str, limit: int = 80) -> str:
     text = " ".join((text or "").split())
     return text[:limit].rstrip() + "…" if len(text) > limit else text
-
-
-def _pct(part: int, whole: int) -> str:
-    return f"{part * 100 // whole}%" if whole else "—"
-
-
-def _latency(totals: dict[str, Any]) -> str:
-    n = totals.get("latency_n", 0)
-    return f"{totals['latency_ms'] / n / 1000:.1f}s" if n else "—"
-
-
-def _name(email: str) -> str:
-    return storage.get_note(email) or email
-
-
-def _kb_cancel(back_cb: str = "cancel") -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[_btn("✖️ Отмена", back_cb)], _dock()])
-
-
-def _kb_skip_note() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[_btn("⏭ Без подписи", "skipnote"), _btn("✖️ Отмена", "cancel")], _dock()])
 
 
 def _email_ok(email: str) -> bool:
@@ -357,29 +295,11 @@ def _email_ok(email: str) -> bool:
     return bool(local) and "." in domain and " " not in email and email.count("@") == 1 and not domain.endswith(".")
 
 
-def parse_email_and_note(text: str) -> tuple[str, str] | None:
-    parts = (text or "").strip().split(maxsplit=1)
-    if not parts:
-        return None
-    email = parts[0].strip().lower()
-    if not _email_ok(email):
-        return None
-    return email, (parts[1].strip() if len(parts) > 1 else "")
+def _kb_cancel(back_cb: str = "st:today") -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[_btn("✖️ Отмена", back_cb)], _dock()])
 
 
-def set_state(user_id: int, state: str, **data: Any) -> None:
-    user_states[user_id] = {"state": state, **data}
-
-
-def get_state(user_id: int) -> dict[str, Any]:
-    return user_states.get(user_id, {})
-
-
-def clear_state(user_id: int) -> None:
-    user_states.pop(user_id, None)
-
-
-# ──────────────────────────── Файлы и экспорты ────────────────────────────
+# ──────────────────────────── Файлы (без бэкапов) ────────────────────────────
 
 def _is_protected(rel_path: str | Path) -> bool:
     p = Path(str(rel_path).replace("\\", "/"))
@@ -397,248 +317,107 @@ def _resolve_target(rel_path: str) -> Path | None:
         return None
     if any(part in BLOCKED_PARTS for part in rel.parts):
         return None
-    if _is_protected(rel):
+    if _is_protected(rel) or target.name.startswith("."):
         return None
     if target.suffix and target.suffix.lower() not in ALLOWED_EXTS:
         return None
     return target
 
 
-def _list_project_files() -> list[Path]:
-    files: list[Path] = []
+def _list_files(only_data: bool = False) -> list[Path]:
+    out: list[Path] = []
     for path in sorted(BASE_DIR.rglob("*")):
         if not path.is_file():
             continue
-        try:
-            rel = path.relative_to(BASE_DIR)
-        except ValueError:
-            continue
+        rel = path.relative_to(BASE_DIR)
         if any(part in BLOCKED_PARTS or part.startswith(".") for part in rel.parts):
             continue
         if _is_protected(rel):
             continue
         if path.suffix.lower() not in ALLOWED_EXTS:
             continue
-        files.append(path)
-    return files
-
-
-def _backup_path_for(target: Path) -> Path:
-    rel_name = "__".join(target.relative_to(BASE_DIR).parts)
-    return BACKUP_DIR / f"{rel_name}.bak"
-
-
-def _backup_file(target: Path) -> Path | None:
-    if not target.is_file():
-        return None
-    backup_path = _backup_path_for(target)
-    shutil.copy2(target, backup_path)
-    return backup_path
+        in_data = len(rel.parts) > 1 and rel.parts[0] == "data"
+        if only_data and not in_data:
+            continue
+        if not only_data and in_data:
+            continue
+        out.append(path)
+    return out
 
 
 def _apply_code(chat_id: int, rel_path: str, content: str) -> None:
     target = _resolve_target(rel_path)
     if target is None:
-        _log_event("🛡️", f"Попытка записи в защищённый файл: {rel_path}")
-        text, kb = _ui(
-            "🛡️", "ДОСТУП ЗАКРЫТ", rel_path,
-            f"<code>{html.escape(rel_path)}</code> защищён или недоступен.",
-            [[_btn("📁 К файлам", "files:0")]],
-        )
-        _send_clean(chat_id, text, kb)
+        _send_clean(chat_id, *_screen("🛡️", "ЗАПРЕЩЕНО", rel_path, "Файл защищён или недоступен.", [[_btn("📁 К файлам", "files:0")]]))
         return
     if target.suffix.lower() == ".py":
         try:
             ast.parse(content, filename=target.name)
         except SyntaxError as e:
-            text, kb = _ui(
-                "❌", "ОШИБКА СИНТАКСИСА", target.name,
-                f"Строка {e.lineno}: <code>{html.escape(e.msg)}</code>\nФайл не изменён.",
-                [[_btn("📁 К файлам", "files:0")]],
-            )
-            _send_clean(chat_id, text, kb)
+            _send_clean(chat_id, *_screen("❌", "СИНТАКСИС", target.name, f"Строка {e.lineno}: <code>{html.escape(e.msg)}</code>", [[_btn("📁 К файлам", "files:0")]]))
             return
-
-    backup = _backup_file(target)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(content, encoding="utf-8")
-    rel_display = str(target.relative_to(BASE_DIR)).replace("\\", "/")
-    _log_event("💾", f"{'Обновлён' if backup else 'Создан'} файл {rel_display}")
-
-    rows: list[list[InlineKeyboardButton]] = []
-    if backup:
-        rows.append([_btn("↩️ Откатить из бэкапа", f"rollback:{rel_display}")])
-    rows.append([_btn("📄 Открыть", f"fview:{rel_display}"), _btn("📁 К файлам", "files:0")])
-    text, kb = _ui(
-        "✅", "СОХРАНЕНО", "обновлён" if backup else "создан",
-        f"<code>{html.escape(rel_display)}</code>  ·  {_fmt_size(len(content.encode('utf-8')))}",
-        rows,
+    rel = target.relative_to(BASE_DIR).as_posix()
+    in_data = rel.startswith("data/")
+    logger.info("file_saved path=%s size=%d", rel, len(content.encode("utf-8")))
+    _send_clean(
+        chat_id,
+        *_screen(
+            "✅", "СОХРАНЕНО", _fmt_size(len(content.encode("utf-8"))),
+            f"<code>{html.escape(rel)}</code>",
+            [[_btn("📄 Открыть", f"fview:{rel}"), _btn("🗃 К data/" if in_data else "📁 К файлам", "data:0" if in_data else "files:0")]],
+        ),
     )
-    _send_clean(chat_id, text, kb)
 
 
-def _build_data_backup_zip() -> io.BytesIO:
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for p in sorted(storage.DATA_DIR.glob("*.json")):
-            zf.write(p, arcname=p.name)
-    buf.seek(0)
-    return buf
+def _read_log_tail(lines_n: int = LOGS_TAIL_LINES) -> str:
+    if not storage.LOG_FILE.is_file():
+        return "Лог-файл пуст."
+    try:
+        with storage.LOG_FILE.open("r", encoding="utf-8", errors="replace") as f:
+            tail = deque(f, maxlen=lines_n)
+        text = "".join(tail).strip()
+        return text[-3500:] if text else "Лог-файл пуст."
+    except OSError as e:
+        return f"Ошибка чтения: {e}"
 
 
-def _build_history_csv() -> io.BytesIO:
-    text_buf = io.StringIO()
-    writer = csv.writer(text_buf)
-    writer.writerow(["timestamp", "sender", "note", "status", "latency_ms", "subject", "request", "response"])
-    history = storage.load_history()
-    for email, entries in sorted(history.items()):
-        note = storage.get_note(email)
-        for e in entries:
-            writer.writerow([
-                e.get("timestamp", ""),
-                email,
-                note,
-                e.get("status", "ok"),
-                e.get("latency_ms", 0),
-                e.get("subject", ""),
-                e.get("request", ""),
-                e.get("response", ""),
-            ])
-    return io.BytesIO(text_buf.getvalue().encode("utf-8-sig"))
+# ──────────────────────────── Экраны ────────────────────────────
 
-
-def _build_sender_md(email: str, note: str, entries: list[dict[str, Any]]) -> io.BytesIO:
-    lines = [
-        f"# История: {note or email}",
-        f"- **E-mail:** `{email}`",
-        f"- **Всего записей:** {len(entries)}",
-        f"- **Экспортировано:** {datetime.now().strftime('%d.%m.%Y %H:%M')}",
-        "",
-    ]
-    for idx, e in enumerate(reversed(entries), 1):
-        lines += [
-            f"## #{idx} · {_fmt_ts(e.get('timestamp', ''))} · {e.get('status', 'ok')}",
-            f"**Тема:** {e.get('subject') or '(без темы)'}",
-            "",
-            "### Запрос",
-            e.get("request") or "—",
-            "",
-            "### Ответ",
-            e.get("response") or "—",
-            "",
-            "---",
-            "",
-        ]
-    return io.BytesIO("\n".join(lines).encode("utf-8"))
-
-
-def _prune_old_history(days: int = 30) -> int:
-    cutoff = (datetime.now() - timedelta(days=days)).isoformat()
-    removed = 0
-
-    def fn(data: dict[str, list[dict[str, Any]]]) -> None:
-        nonlocal removed
-        for email in list(data.keys()):
-            old_len = len(data[email])
-            data[email] = [e for e in data[email] if e.get("timestamp", "") >= cutoff]
-            removed += old_len - len(data[email])
-            if not data[email]:
-                del data[email]
-
-    storage._mutate(storage.HISTORY_FILE, {}, fn)
-    return removed
-
-
-# ──────────────────────────── Экраны (единый стиль _ui) ────────────────────────────
-
-def render_stats(period: str, banner: str = "") -> tuple[str, InlineKeyboardMarkup]:
-    days = PERIOD_DAYS[period]
-    label = dict(PERIODS)[period]
-    stats = storage.get_stats(days, chart_days=7 if days in (1, 7) else 14)
+def render_stats(period: str = "today", toast: str = "") -> tuple[str, InlineKeyboardMarkup]:
+    stats = storage.get_stats(PERIOD_DAYS.get(period, 1), chart_days=7 if period in ("today", "7") else 14)
     t = stats["totals"]
-    req = t["requests"]
-
-    if req == 0:
-        kpi_block = "<pre>За этот период запросов не было.</pre>"
-    else:
-        kpi_block = (
-            "<pre>"
-            f"Запросов  {req:<5}  Успех    {_pct(t['ok'], req)}\n"
-            f"Ошибок    {t['errors']:<5}  Блок     {t['blocked']}\n"
-            f"Фото      {t['images']:<5}  Задержка {_latency(t)}"
-            "</pre>"
-        )
-
-    body = f"{kpi_block}\n<b>📈 Динамика</b>\n{_bar_chart(stats['series'])}"
-    period_row = [_btn((f"• {title}" if p == period else title), f"st:{p}") for p, title in PERIODS]
-    rows = [
-        period_row,
-        [_btn("🏆 Топ", f"top:{period}:0"), _btn("🕐 Часы", f"hrs:{period}"), _btn("🔄 Обновить", f"st:{period}")],
-    ]
-    return _ui("📊", "ОБЗОР", label, body, rows, banner=banner)
+    avg_s = f"{t['latency_ms'] / t['latency_n'] / 1000:.1f}s" if t["latency_n"] else "—"
+    main_state = "🟢 работает" if _is_main_running() else "🔴 остановлен"
+    kpi = (
+        "<pre>"
+        f"main.py   {main_state}\n"
+        f"Запросов  {t['requests']:<5} Успех   {t['ok']}\n"
+        f"Ошибок    {t['errors']:<5} Фото    {t['images']}\n"
+        f"Отклик    {avg_s}"
+        "</pre>"
+    )
+    body = f"{kpi}\n<b>Динамика</b>\n{_bar_chart(stats['series'])}"
+    period_row = [_btn((f"• {lbl}" if p == period else lbl), f"st:{p}") for p, lbl in PERIODS]
+    rows = [period_row, [_btn("🔄 Обновить", f"st:{period}")]]
+    return _screen("📊", "ОБЗОР", dict(PERIODS).get(period, period), body, rows, toast=toast)
 
 
-def render_hours(period: str) -> tuple[str, InlineKeyboardMarkup]:
-    days = PERIOD_DAYS[period]
-    label = dict(PERIODS)[period]
-    stats = storage.get_stats(days)
-    body = _hours_chart(stats["hours"])
-    rows = [[_btn("◀️ К обзору", f"st:{period}")]]
-    return _ui("🕐", "ПО ЧАСАМ", label, body, rows)
-
-
-def render_top(period: str, page: int) -> tuple[str, InlineKeyboardMarkup]:
-    days = PERIOD_DAYS[period]
-    label = dict(PERIODS)[period]
-    stats = storage.get_stats(days)
-    by_sender = stats["by_sender"]
-    senders = storage.load_senders()
-
-    items = sorted(senders.items(), key=lambda kv: (-by_sender.get(kv[1]["email"], 0), kv[1]["email"]))
-    if not items:
-        return _ui("🏆", "ТОП АДРЕСОВ", label, "<i>Список пуст.</i>", [[_btn("◀️ К обзору", f"st:{period}")]])
-
-    total_pages = max(1, (len(items) + TOP_PAGE_SIZE - 1) // TOP_PAGE_SIZE)
-    page = max(0, min(page, total_pages - 1))
-    start = page * TOP_PAGE_SIZE
-
-    rows = [
-        [_btn(f"{rank}. {item['note'] or item['email']}  ·  {by_sender.get(item['email'], 0)}", f"card:{sid}:0")]
-        for rank, (sid, item) in enumerate(items[start:start + TOP_PAGE_SIZE], start + 1)
-    ]
-    if total_pages > 1:
-        nav = []
-        if page > 0:
-            nav.append(_btn("⬅️", f"top:{period}:{page - 1}"))
-        nav.append(_btn(f"{page + 1}/{total_pages}", "noop"))
-        if page < total_pages - 1:
-            nav.append(_btn("➡️", f"top:{period}:{page + 1}"))
-        rows.append(nav)
-    rows.append([_btn("◀️ К обзору", f"st:{period}")])
-    return _ui("🏆", "ТОП АДРЕСОВ", label, f"<i>Страница {page + 1} из {total_pages}</i>", rows)
-
-
-def render_senders_list(page: int, banner: str = "") -> tuple[str, InlineKeyboardMarkup]:
-    senders = storage.load_senders()
-    actions = [_btn("➕ Добавить", "add"), _btn("🔎 Поиск", "search"), _btn("📥 Импорт", "bulk_import")]
+def render_senders(page: int = 0, toast: str = "") -> tuple[str, InlineKeyboardMarkup]:
+    senders = sorted(storage.load_senders().items(), key=lambda kv: (kv[1]["note"] or kv[1]["email"]).lower())
+    banned_n = len(storage.get_banned_set())
+    actions = [_btn("➕ Добавить", "add"), _btn("🔎 Поиск", "search"), _btn(f"🚫 Бан-лист ({banned_n})", "bans:0")]
 
     if not senders:
-        return _ui(
-            "👥", "АДРЕСА", "0",
-            "<i>Список пуст.</i>\nПришлите <code>user@mail.ru Имя</code> или используйте кнопки.",
-            [actions], banner=banner,
-        )
+        return _screen("👥", "АДРЕСА", "0", "<i>Список пуст.</i>", [actions], toast=toast)
 
-    items = sorted(senders.items(), key=lambda kv: (kv[1]["note"] or kv[1]["email"]).lower())
-    total_pages = max(1, (len(items) + SENDERS_PAGE_SIZE - 1) // SENDERS_PAGE_SIZE)
+    total_pages = max(1, (len(senders) + SENDERS_PAGE_SIZE - 1) // SENDERS_PAGE_SIZE)
     page = max(0, min(page, total_pages - 1))
-    chunk = items[page * SENDERS_PAGE_SIZE:(page + 1) * SENDERS_PAGE_SIZE]
-
     rows: list[list[InlineKeyboardButton]] = [actions]
-    for sid, item in chunk:
-        s = storage.get_sender_stats(item["email"])
-        rows.append([_btn(f"👤 {item['note'] or item['email']}  ·  {s['requests']}", f"card:{sid}:0")])
-
+    for sid, item in senders[page * SENDERS_PAGE_SIZE:(page + 1) * SENDERS_PAGE_SIZE]:
+        st = storage.get_sender_stats(item["email"])
+        rows.append([_btn(f"👤 {item['note'] or item['email']}  ·  {st['requests']}", f"card:{sid}:0")])
     if total_pages > 1:
         nav = []
         if page > 0:
@@ -647,260 +426,121 @@ def render_senders_list(page: int, banner: str = "") -> tuple[str, InlineKeyboar
         if page < total_pages - 1:
             nav.append(_btn("➡️", f"list:{page + 1}"))
         rows.append(nav)
-    return _ui("👥", "АДРЕСА", str(len(items)), f"<i>Страница {page + 1} из {total_pages}</i>", rows, banner=banner)
+    return _screen("👥", "АДРЕСА", str(len(senders)), f"<i>Стр. {page + 1}/{total_pages}</i>", rows, toast=toast)
 
 
-def render_sender_card(sid: str, page: int) -> tuple[str, InlineKeyboardMarkup]:
+def render_sender_card(sid: str, page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
     item = storage.load_senders().get(sid)
-    if item is None:
-        return _ui("👤", "КОНТАКТ", "удалён", "<i>Адрес больше не в списке.</i>", [[_btn("◀️ К списку", "list:0")]])
-
+    if not item:
+        return _screen("👤", "КОНТАКТ", "удалён", "<i>Адрес не найден.</i>", [[_btn("◀️ К адресам", "list:0")]])
     email = item["email"]
     s = storage.get_sender_stats(email)
     history = list(reversed(storage.load_history().get(email, [])))
     total = len(history)
-
-    kpi = (
-        "<pre>"
-        f"Запросов  {s['requests']:<5}  Успех    {_pct(s['ok'], s['requests'])}\n"
-        f"Ошибок    {s['errors']:<5}  Блок     {s['blocked']}\n"
-        f"Задержка  {_latency(s):<5}  Добавлен {_fmt_ts(item['added_at'])}"
-        "</pre>"
-    )
-    body_lines = [f"<code>{html.escape(email)}</code>", kpi]
-
-    total_pages = max(1, (total + HISTORY_PAGE_SIZE - 1) // HISTORY_PAGE_SIZE)
-    page = max(0, min(page, total_pages - 1))
-    start = page * HISTORY_PAGE_SIZE
-
+    body_lines = [
+        f"<code>{html.escape(email)}</code>",
+        f"<pre>Запросов {s['requests']:<4} OK {s['ok']}\nОшибок   {s['errors']:<4} Добавлен {_fmt_ts(item['added_at'])}</pre>",
+    ]
     rows: list[list[InlineKeyboardButton]] = []
     if total:
-        body_lines.append(f"<b>🕘 История</b>  ·  <i>{page + 1}/{total_pages}</i>")
-        for offset, entry in enumerate(history[start:start + HISTORY_PAGE_SIZE]):
-            idx = start + offset
-            icon = STATUS_ICON.get(entry.get("status", "ok"), "✅")
-            body_lines.append(f"{icon} <b>#{total - idx}</b> · {_fmt_ts(entry.get('timestamp', ''))} — <i>{html.escape(_shorten(entry.get('request', ''), 65))}</i>")
-            rows.append([_btn(f"🔍 #{total - idx}  ·  {_shorten(entry.get('subject') or 'без темы', 26)}", f"ent:{sid}:{idx}")])
-
-    if total > HISTORY_PAGE_SIZE:
-        nav = []
-        if page > 0:
-            nav.append(_btn("⬅️", f"card:{sid}:{page - 1}"))
-        nav.append(_btn(f"{page + 1}/{total_pages}", "noop"))
-        if page < total_pages - 1:
-            nav.append(_btn("➡️", f"card:{sid}:{page + 1}"))
-        rows.append(nav)
-
-    rows.append([_btn("✏️ Подпись", f"edit:{sid}"), _btn("📄 MD", f"expmd:{sid}"), _btn("🗑 Удалить", f"del:{sid}")])
-    rows.append([_btn("◀️ К списку", "list:0")])
-    return _ui("👤", html.escape(item["note"] or email), "контакт", "\n".join(body_lines), rows)
+        for idx, e in enumerate(history[page * HISTORY_PAGE_SIZE:(page + 1) * HISTORY_PAGE_SIZE], page * HISTORY_PAGE_SIZE):
+            em = STATUS_EMOJI.get(e.get("status", "ok"), "✅")
+            body_lines.append(f"{em} <b>#{total - idx}</b> · {_fmt_ts(e.get('timestamp', ''))} — <i>{html.escape(_shorten(e.get('request', ''), 55))}</i>")
+            rows.append([_btn(f"🔍 #{total - idx} · {_shorten(e.get('subject') or 'без темы', 25)}", f"ent:{sid}:{idx}")])
+    rows.append([_btn("✏️ Подпись", f"edit:{sid}"), _btn("🚫 Забанить", f"ban_ask:{sid}"), _btn("🗑 Удалить", f"del:{sid}")])
+    rows.append([_btn("◀️ К адресам", "list:0")])
+    return _screen("👤", html.escape(item["note"] or email), "контакт", "\n".join(body_lines), rows)
 
 
-def render_entry(sid: str, idx: int) -> tuple[str, InlineKeyboardMarkup]:
-    item = storage.load_senders().get(sid)
-    if item is None:
-        return _ui("📄", "ЗАПИСЬ", "ошибка", "<i>Адрес не найден.</i>", [[_btn("◀️ К списку", "list:0")]])
-    history = list(reversed(storage.load_history().get(item["email"], [])))
-    if not 0 <= idx < len(history):
-        return _ui("📄", "ЗАПИСЬ", "ошибка", "<i>Запись не найдена.</i>", [[_btn("◀️ К карточке", f"card:{sid}:0")]])
-    entry = history[idx]
-    icon = STATUS_ICON.get(entry.get("status", "ok"), "✅")
-    body = (
-        f"<b>От:</b> {html.escape(_name(item['email']))}\n"
-        f"<b>Тема:</b> {html.escape(entry.get('subject') or 'без темы')}\n\n"
-        f"<b>📤 Запрос</b>\n{html.escape((entry.get('request') or '')[:DETAIL_LEN]) or '—'}\n\n"
-        f"<b>🤖 Ответ</b>\n{html.escape((entry.get('response') or '')[:DETAIL_LEN]) or '—'}"
-    )
-    rows: list[list[InlineKeyboardButton]] = []
-    nav = []
-    if idx + 1 < len(history):
-        nav.append(_btn("⬅️ Старее", f"ent:{sid}:{idx + 1}"))
-    if idx > 0:
-        nav.append(_btn("Новее ➡️", f"ent:{sid}:{idx - 1}"))
-    if nav:
-        rows.append(nav)
-    rows.append([_btn("◀️ К карточке", f"card:{sid}:{idx // HISTORY_PAGE_SIZE}")])
-    return _ui(icon, "ЗАПИСЬ", _fmt_ts(entry.get("timestamp", "")), body, rows)
-
-
-def render_files(page: int, banner: str = "") -> tuple[str, InlineKeyboardMarkup]:
-    files = _list_project_files()
-    total_pages = max(1, (len(files) + FILES_PAGE_SIZE - 1) // FILES_PAGE_SIZE)
-    page = max(0, min(page, total_pages - 1))
-    chunk = files[page * FILES_PAGE_SIZE:(page + 1) * FILES_PAGE_SIZE]
-
-    rows: list[list[InlineKeyboardButton]] = []
-    for p in chunk:
-        rel = str(p.relative_to(BASE_DIR)).replace("\\", "/")
-        size = _fmt_size(p.stat().st_size)
-        if rel == "settings.py":
-            icon = "🎛"
-        elif rel.startswith("data/"):
-            icon = "🗃"
-        elif p.suffix.lower() == ".py":
-            icon = "🐍"
-        else:
-            icon = "📄"
-        rows.append([_btn(f"{icon} {rel}   {size}", f"fview:{rel}")])
-
-    if total_pages > 1:
-        nav = []
-        if page > 0:
-            nav.append(_btn("⬅️", f"files:{page - 1}"))
-        nav.append(_btn(f"{page + 1}/{total_pages}", "noop"))
-        if page < total_pages - 1:
-            nav.append(_btn("➡️", f"files:{page + 1}"))
-        rows.append(nav)
-
-    rows.append([_btn("➕ Новый файл", "fnew"), _btn("◀️ Система", "sys")])
-    return _ui("📁", "ФАЙЛЫ", str(len(files)), "<i><code>bot.py</code> скрыт и защищён.</i>", rows, banner=banner)
-
-
-def render_file_card(rel_path: str, banner: str = "") -> tuple[str, InlineKeyboardMarkup]:
-    target = _resolve_target(rel_path)
-    if target is None or not target.is_file():
-        return _ui("📄", "ФАЙЛ", "ошибка", "<i>Файл защищён или недоступен.</i>", [[_btn("◀️ К файлам", "files:0")]])
-
-    rel = str(target.relative_to(BASE_DIR)).replace("\\", "/")
-    stat = target.stat()
-    mtime = datetime.fromtimestamp(stat.st_mtime).strftime("%d.%m.%Y %H:%M")
-    has_bak = _backup_path_for(target).is_file()
-
-    body = (
-        "<pre>"
-        f"Размер   {_fmt_size(stat.st_size)}\n"
-        f"Изменён  {mtime}\n"
-        f"Бэкап    {'есть' if has_bak else 'нет'}"
-        "</pre>"
-    )
-    rows: list[list[InlineKeyboardButton]] = [
-        [_btn("👁 Код", f"fcat:{rel}"), _btn("📥 Скачать", f"fget:{rel}")],
-        [_btn("✏️ Обновить", f"fedit:{rel}"), _btn("🗑 Удалить", f"fdel:{rel}")],
-    ]
-    if has_bak:
-        rows.append([_btn("↩️ Откатить из бэкапа", f"rollback:{rel}")])
-    rows.append([_btn("◀️ К файлам", "files:0")])
-    return _ui("📄", html.escape(rel), "файл", body, rows, banner=banner)
-
-
-def render_ban_list(page: int, banner: str = "") -> tuple[str, InlineKeyboardMarkup]:
+def render_ban_list(page: int = 0, toast: str = "") -> tuple[str, InlineKeyboardMarkup]:
     banned = sorted(storage.get_banned_set())
     if not banned:
-        return _ui("🚫", "БАН-ЛИСТ", "0", "<i>Заблокированных адресов нет.</i>", [[_btn("◀️ Система", "sys")]], banner=banner)
-
+        return _screen("🚫", "БАН-ЛИСТ", "0", "<i>Заблокированных нет.</i>", [[_btn("◀️ К адресам", "list:0")]], toast=toast)
     total_pages = max(1, (len(banned) + BAN_PAGE_SIZE - 1) // BAN_PAGE_SIZE)
     page = max(0, min(page, total_pages - 1))
-    chunk = banned[page * BAN_PAGE_SIZE:(page + 1) * BAN_PAGE_SIZE]
+    rows = [
+        [_btn(f"🔓 {e}", f"unban:{storage.sender_id(e)}"), _btn("✅ + довер.", f"unban_add:{storage.sender_id(e)}")]
+        for e in banned[page * BAN_PAGE_SIZE:(page + 1) * BAN_PAGE_SIZE]
+    ]
+    rows.append([_btn("◀️ К адресам", "list:0")])
+    return _screen("🚫", "БАН-ЛИСТ", str(len(banned)), "<i>Нажмите для разблокировки.</i>", rows, toast=toast)
 
+
+def render_files(page: int = 0, only_data: bool = False, toast: str = "") -> tuple[str, InlineKeyboardMarkup]:
+    files = _list_files(only_data=only_data)
+    prefix = "data" if only_data else "files"
+    title = "ФАЙЛЫ · DATA/" if only_data else "ФАЙЛЫ"
     rows: list[list[InlineKeyboardButton]] = []
-    for email in chunk:
-        sid = storage.sender_id(email)
-        rows.append([_btn(f"🔓 {email}", f"unban:{sid}"), _btn("✅ + довер.", f"unban_add:{sid}")])
+    if not only_data:
+        rows.append([_btn("🗃 data/ (данные и логи)", "data:0"), _btn("➕ Новый файл", "fnew")])
+    else:
+        rows.append([_btn("📁 Код проекта", "files:0")])
 
+    total_pages = max(1, (len(files) + FILES_PAGE_SIZE - 1) // FILES_PAGE_SIZE)
+    page = max(0, min(page, total_pages - 1))
+    for p in files[page * FILES_PAGE_SIZE:(page + 1) * FILES_PAGE_SIZE]:
+        rel = p.relative_to(BASE_DIR).as_posix()
+        icon = "🧾" if p.suffix == ".log" else ("🗃" if only_data else ("🐍" if p.suffix == ".py" else "📄"))
+        rows.append([_btn(f"{icon} {rel} · {_fmt_size(p.stat().st_size)}", f"fview:{rel}")])
     if total_pages > 1:
         nav = []
         if page > 0:
-            nav.append(_btn("⬅️", f"bans:{page - 1}"))
+            nav.append(_btn("⬅️", f"{prefix}:{page - 1}"))
         nav.append(_btn(f"{page + 1}/{total_pages}", "noop"))
         if page < total_pages - 1:
-            nav.append(_btn("➡️", f"bans:{page + 1}"))
+            nav.append(_btn("➡️", f"{prefix}:{page + 1}"))
         rows.append(nav)
-
     rows.append([_btn("◀️ Система", "sys")])
-    return _ui("🚫", "БАН-ЛИСТ", str(len(banned)), "<i>Выберите действие для адреса.</i>", rows, banner=banner)
+    hint = "<i>Данные бота (можно скачивать и удалять).</i>" if only_data else "<i>bot.py скрыт и защищён.</i>"
+    return _screen("🗃" if only_data else "📁", title, str(len(files)), hint, rows, toast=toast)
 
 
-def render_notes(page: int) -> tuple[str, InlineKeyboardMarkup]:
-    notes = _load_notes()
-    if not notes:
-        return _ui("🗒", "ЗАМЕТКИ", "0", "<i>Блокнот пуст.</i>", [[_btn("➕ Добавить", "note_add"), _btn("◀️ Система", "sys")]])
-
-    total_pages = max(1, (len(notes) + NOTES_PAGE_SIZE - 1) // NOTES_PAGE_SIZE)
-    page = max(0, min(page, total_pages - 1))
-    start = page * NOTES_PAGE_SIZE
-    chunk = notes[start:start + NOTES_PAGE_SIZE]
-
-    lines = []
-    rows: list[list[InlineKeyboardButton]] = []
-    for offset, n in enumerate(chunk):
-        idx = start + offset
-        lines.append(f"<b>#{idx + 1}</b> · <i>{_fmt_ts(n.get('ts', ''))}</i>\n{html.escape(_shorten(n.get('text', ''), 120))}")
-        rows.append([_btn(f"🗑 #{idx + 1} · {_shorten(n.get('text', ''), 24)}", f"note_del:{idx}")])
-
-    if total_pages > 1:
-        nav = []
-        if page > 0:
-            nav.append(_btn("⬅️", f"notes:{page - 1}"))
-        nav.append(_btn(f"{page + 1}/{total_pages}", "noop"))
-        if page < total_pages - 1:
-            nav.append(_btn("➡️", f"notes:{page + 1}"))
-        rows.append(nav)
-
-    rows.append([_btn("➕ Добавить", "note_add"), _btn("◀️ Система", "sys")])
-    return _ui("🗒", "ЗАМЕТКИ", str(len(notes)), "\n\n".join(lines), rows)
+def render_file_card(rel_path: str) -> tuple[str, InlineKeyboardMarkup]:
+    target = _resolve_target(rel_path)
+    in_data = rel_path.replace("\\", "/").startswith("data/")
+    back_cb = "data:0" if in_data else "files:0"
+    if not target or not target.is_file():
+        return _screen("📄", "ФАЙЛ", "ошибка", "<i>Файл защищён или не найден.</i>", [[_btn("◀️ Назад", back_cb)]])
+    rel = target.relative_to(BASE_DIR).as_posix()
+    st = target.stat()
+    body = f"<pre>Размер  {_fmt_size(st.st_size)}\nИзменён {datetime.fromtimestamp(st.st_mtime):%d.%m.%Y %H:%M}</pre>"
+    rows = [
+        [_btn("👁 Смотреть", f"fcat:{rel}"), _btn("📥 Скачать", f"fget:{rel}")],
+        [_btn("✏️ Обновить", f"fedit:{rel}"), _btn("🗑 Удалить", f"fdel:{rel}")],
+        [_btn("◀️ Назад", back_cb)],
+    ]
+    return _screen("🗃" if in_data else "📄", html.escape(rel), "файл", body, rows)
 
 
-def render_logs(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
-    items = list(_event_logs)
-    if not items:
-        return _ui("🧾", "ЛОГИ", "0", "<i>Событий пока нет.</i>", [[_btn("🔄 Обновить", "logs:0"), _btn("◀️ Система", "sys")]])
-
-    total_pages = max(1, (len(items) + LOGS_PAGE_SIZE - 1) // LOGS_PAGE_SIZE)
-    page = max(0, min(page, total_pages - 1))
-    chunk = items[page * LOGS_PAGE_SIZE:(page + 1) * LOGS_PAGE_SIZE]
-    body = "<pre>" + "\n".join(html.escape(line) for line in chunk) + "</pre>"
-
-    rows: list[list[InlineKeyboardButton]] = []
-    if total_pages > 1:
-        nav = []
-        if page > 0:
-            nav.append(_btn("⬅️", f"logs:{page - 1}"))
-        nav.append(_btn(f"{page + 1}/{total_pages}", "noop"))
-        if page < total_pages - 1:
-            nav.append(_btn("➡️", f"logs:{page + 1}"))
-        rows.append(nav)
-    rows.append([_btn("🔄 Обновить", f"logs:{page}"), _btn("🧹 Очистить", "logs_clear"), _btn("◀️ Система", "sys")])
-    return _ui("🧾", "ЛОГИ", str(len(items)), body, rows)
+def render_logs(toast: str = "") -> tuple[str, InlineKeyboardMarkup]:
+    sz = _fmt_size(storage.LOG_FILE.stat().st_size) if storage.LOG_FILE.is_file() else "0 B"
+    tail = _read_log_tail()
+    rows = [
+        [_btn("📥 Скачать app.log", "log_get"), _btn("🧹 Очистить", "log_clear")],
+        [_btn("🔄 Обновить", "logs"), _btn("◀️ Система", "sys")],
+    ]
+    return _screen("🧾", "ЛОГИ", sz, f"<pre>{html.escape(tail)}</pre>", rows, toast=toast)
 
 
-def render_status() -> tuple[str, InlineKeyboardMarkup]:
-    uptime = _fmt_uptime(time.time() - STARTED_AT)
-    data_sz = _fmt_size(_dir_size(storage.DATA_DIR))
-    bak_sz = _fmt_size(_dir_size(BACKUP_DIR))
+def render_system(toast: str = "") -> tuple[str, InlineKeyboardMarkup]:
+    running = _is_main_running()
+    pid_txt = f"PID {_main_proc.pid}" if running and _main_proc else "остановлен"
+    main_btn = _btn("⏹ Остановить main.py", "main_stop") if running else _btn("▶️ Запустить main.py", "main_start")
     disk = shutil.disk_usage(BASE_DIR)
-
-    senders_n = len(storage.load_senders())
-    banned_n = len(storage.get_banned_set())
-    entries_n = sum(len(v) for v in storage.load_history().values())
-    tracked_n = sum(len(dq) for dq in _chat_messages.values())
-
     body = (
         "<pre>"
-        f"Uptime     {uptime}\n"
-        f"Адреса     {senders_n} довер. / {banned_n} бан\n"
-        f"История    {entries_n} записей\n"
-        f"ID в RAM   {tracked_n} / {MAX_TRACKED_MSGS}\n"
-        f"Логи       {len(_event_logs)} / {MAX_LOGS}\n"
-        f"data/      {data_sz}\n"
-        f".backups/  {bak_sz}\n"
-        f"Диск       {_fmt_size(disk.free)} / {_fmt_size(disk.total)}\n"
-        f"Gemini     {'подключён' if gemini_mod else 'не найден'}"
+        f"main.py  {'🟢 ' if running else '🔴 '}{pid_txt}\n"
+        f"Uptime   {_fmt_uptime(time.time() - STARTED_AT)}\n"
+        f"Диск     {_fmt_size(disk.free)} / {_fmt_size(disk.total)}"
         "</pre>"
     )
-    rows = [[_btn("🔄 Обновить", "status"), _btn("◀️ Система", "sys")]]
-    return _ui("📡", "СТАТУС", "система", body, rows)
-
-
-def render_system(banner: str = "") -> tuple[str, InlineKeyboardMarkup]:
-    banned_count = len(storage.get_banned_set())
     rows = [
-        [_btn("📁 Файлы", "files:0"), _btn(f"🚫 Бан-лист ({banned_count})", "bans:0")],
-        [_btn("🗒 Заметки", "notes:0"), _btn("🧾 Логи", "logs:0")],
-        [_btn("📡 Статус", "status"), _btn("🧪 Тест Gemini", "ai_test")],
-        [_btn("📦 Бэкап ZIP", "backup_zip"), _btn("📊 Экспорт CSV", "export_csv")],
+        [main_btn],
+        [_btn("📁 Файлы", "files:0"), _btn("🧾 Логи", "logs")],
+        [_btn("🧪 Тест Gemini", "ai_test"), _btn("📊 Экспорт CSV", "export_csv")],
         [_btn("🧹 Чистка >30д", "prune_ask"), _btn("💥 Сброс данных", "factory_ask")],
     ]
-    return _ui("⚙️", "СИСТЕМА", "управление", "<i>Выберите раздел. <code>bot.py</code> защищён.</i>", rows, banner=banner)
+    return _screen("⚙️", "СИСТЕМА", "управление", body, rows, toast=toast)
 
 
 # ──────────────────────────── Очередь новых отправителей ────────────────────────────
@@ -910,8 +550,8 @@ def _pending_watcher() -> None:
         try:
             for token, email, subject in storage.pop_unnotified_pending():
                 subj = html.escape(subject[:80]) if subject else "без темы"
-                _log_event("✉️", f"Новый отправитель: {email}")
-                text, kb = _ui(
+                logger.info("pending_notify_sent email=%s token=%s", email, token)
+                text, kb = _screen(
                     "✉️", "НОВЫЙ ОТПРАВИТЕЛЬ", "",
                     f"<code>{html.escape(email)}</code>\n<i>{subj}</i>",
                     [[_btn("✅ Принять", f"quickadd:{token}"), _btn("🚫 Отклонить", f"quickban:{token}")]],
@@ -919,804 +559,450 @@ def _pending_watcher() -> None:
                 )
                 sent = bot.send_message(OWNER_ID, text, reply_markup=kb)
                 _track_msg(OWNER_ID, sent.message_id)
-        except Exception as e:  # noqa: BLE001
-            logger.warning("Ошибка в _pending_watcher: %s", e)
+        except Exception:  # noqa: BLE001
+            logger.exception("pending_watcher_error")
         time.sleep(PENDING_POLL_SEC)
 
 
-# ──────────────────────────── Команды ────────────────────────────
+# ──────────────────────────── Команды и ввод ────────────────────────────
 
-@bot.message_handler(commands=["start", "help", "menu"], func=is_owner)
-def cmd_start(message: Message) -> None:
-    clear_state(message.from_user.id)
-    _clear_chat(message.chat.id, message.message_id)
-    tmp = bot.send_message(message.chat.id, "…", reply_markup=ReplyKeyboardRemove())
-    _delete_msg(message.chat.id, tmp.message_id)
-    text, kb = render_stats("today")
-    _send_clean(message.chat.id, text, kb)
-
-
-@bot.message_handler(commands=["cancel"], func=is_owner)
-def cmd_cancel(message: Message) -> None:
-    _track_msg(message.chat.id, message.message_id)
-    clear_state(message.from_user.id)
-    text, kb = render_stats("today")
-    _send_clean(message.chat.id, text, kb)
-
-
-@bot.message_handler(commands=["stats"], func=is_owner)
-def cmd_stats(message: Message) -> None:
-    _track_msg(message.chat.id, message.message_id)
-    clear_state(message.from_user.id)
-    text, kb = render_stats("today")
-    _send_clean(message.chat.id, text, kb)
-
-
-@bot.message_handler(commands=["list"], func=is_owner)
-def cmd_list(message: Message) -> None:
-    _track_msg(message.chat.id, message.message_id)
-    clear_state(message.from_user.id)
-    text, kb = render_senders_list(0)
-    _send_clean(message.chat.id, text, kb)
-
-
-@bot.message_handler(commands=["files"], func=is_owner)
-def cmd_files(message: Message) -> None:
-    _track_msg(message.chat.id, message.message_id)
-    clear_state(message.from_user.id)
-    text, kb = render_files(0)
-    _send_clean(message.chat.id, text, kb)
-
-
-@bot.message_handler(commands=["get"], func=is_owner)
-def cmd_get(message: Message) -> None:
-    _track_msg(message.chat.id, message.message_id)
-    parts = (message.text or "").split(maxsplit=1)
-    if len(parts) < 2:
-        text, kb = _ui("📥", "КОМАНДА", "get", "<code>/get имя_файла.py</code>", [[_btn("📁 К файлам", "files:0")]])
-        _send_clean(message.chat.id, text, kb)
-        return
-    target = _resolve_target(parts[1])
-    if target is None or not target.is_file():
-        text, kb = _ui("⛔", "ОШИБКА", "", "<i>Файл защищён или не найден.</i>", [[_btn("📁 К файлам", "files:0")]])
-        _send_clean(message.chat.id, text, kb)
-        return
-    with target.open("rb") as f:
-        sent = bot.send_document(message.chat.id, f, caption=str(target.relative_to(BASE_DIR)))
-        _track_msg(message.chat.id, sent.message_id)
-
-
-@bot.message_handler(commands=["write", "update"], func=is_owner)
-def cmd_write(message: Message) -> None:
-    _track_msg(message.chat.id, message.message_id)
-    raw = (message.text or "").split(maxsplit=1)
-    if len(raw) < 2:
-        text, kb = _ui("✏️", "КОМАНДА", "write", "<code>/write файл.py</code>", [[_btn("📁 К файлам", "files:0")]])
-        _send_clean(message.chat.id, text, kb)
-        return
-    rest = raw[1]
-    if "\n" in rest:
-        rel_path, code = rest.split("\n", 1)
-        _apply_code(message.chat.id, rel_path, code)
-        return
-    target = _resolve_target(rest.strip())
-    if target is None:
-        text, kb = _ui("⛔", "ОШИБКА", "", "<i>Файл защищён или недоступен.</i>", [[_btn("📁 К файлам", "files:0")]])
-        _send_clean(message.chat.id, text, kb)
-        return
-    set_state(message.from_user.id, ST_WAIT_CODE, target_path=rest.strip())
-    text, _ = _ui("✏️", "ОБНОВЛЕНИЕ", rest.strip(), "Пришлите код текстом или документом.")
-    _send_clean(message.chat.id, text, _kb_cancel("files:0"))
-
-
-# ──────────────────────────── Состояния ввода ────────────────────────────
-
-@bot.message_handler(func=_owner_in_state(ST_WAIT_SEARCH), content_types=["text"])
-def process_search(message: Message) -> None:
-    _track_msg(message.chat.id, message.message_id)
-    clear_state(message.from_user.id)
-    query = (message.text or "").strip().lower()
-    if not query:
-        text, kb = render_senders_list(0)
-        _send_clean(message.chat.id, text, kb)
-        return
-
-    rows: list[list[InlineKeyboardButton]] = []
-    for sid, item in storage.load_senders().items():
-        if query in item["email"].lower() or query in (item.get("note") or "").lower():
-            rows.append([_btn(f"👤 {item['note'] or item['email']}", f"card:{sid}:0")])
-        if len(rows) >= 6:
-            break
-
-    hist_hits = 0
-    for email, entries in storage.load_history().items():
-        sid = storage.sender_id(email)
-        for idx, e in enumerate(reversed(entries)):
-            blob = f"{e.get('subject', '')} {e.get('request', '')} {e.get('response', '')}".lower()
-            if query in blob:
-                label = _shorten(e.get("subject") or e.get("request") or "запись", 26)
-                rows.append([_btn(f"💬 {_name(email)[:12]} · {label}", f"ent:{sid}:{idx}")])
-                hist_hits += 1
-                if hist_hits >= 8:
-                    break
-        if hist_hits >= 8:
-            break
-
-    note_hits = [n for n in _load_notes() if query in n.get("text", "").lower()]
-    if note_hits:
-        rows.append([_btn(f"🗒 Совпадений в заметках: {len(note_hits)}", "notes:0")])
-
-    rows.append([_btn("🔎 Новый поиск", "search"), _btn("◀️ Адреса", "list:0")])
-    body = "<i>Ничего не найдено.</i>" if len(rows) == 1 else f"<i>Найдено результатов: {len(rows) - 1}</i>"
-    text, kb = _ui("🔎", "ПОИСК", query, body, rows)
-    _send_clean(message.chat.id, text, kb)
-
-
-@bot.message_handler(func=_owner_in_state(ST_BULK_IMPORT), content_types=["text"])
-def process_bulk_import(message: Message) -> None:
-    _track_msg(message.chat.id, message.message_id)
-    clear_state(message.from_user.id)
-    raw = (message.text or "").splitlines()
-    added, skipped, invalid = 0, 0, 0
-    for line in raw:
-        line = line.strip()
-        if not line:
-            continue
-        parsed = parse_email_and_note(line)
-        if parsed is None:
-            invalid += 1
-            continue
-        email, note = parsed
-        if storage.add_sender(email, note, added_by=message.from_user.id):
-            added += 1
-        else:
-            skipped += 1
-    _log_event("📥", f"Импорт: +{added}, дублей {skipped}, ошибок {invalid}")
-    banner = f"📥 <i>Импорт: +{added} · дублей {skipped} · ошибок {invalid}</i>"
-    text, kb = render_senders_list(0, banner=banner)
-    _send_clean(message.chat.id, text, kb)
-
-
-@bot.message_handler(func=_owner_in_state(ST_WAIT_OWNER_NOTE), content_types=["text"])
-def process_owner_note(message: Message) -> None:
-    _track_msg(message.chat.id, message.message_id)
-    clear_state(message.from_user.id)
-    body = (message.text or "").strip()
-    if body:
-        notes = _load_notes()
-        notes.insert(0, {"text": body, "ts": storage.now_iso()})
-        _save_notes(notes)
-        _log_event("🗒", "Добавлена заметка")
-    text, kb = render_notes(0)
-    _send_clean(message.chat.id, text, kb)
-
-
-@bot.message_handler(func=_owner_in_state(ST_WAIT_AI_TEST), content_types=["text"])
-def process_ai_test(message: Message) -> None:
-    _track_msg(message.chat.id, message.message_id)
-    clear_state(message.from_user.id)
-    if gemini_mod is None:
-        text, kb = _ui("🤖", "GEMINI", "ошибка", "<i>Модуль gemini.py не найден.</i>", [[_btn("◀️ Система", "sys")]])
-        _send_clean(message.chat.id, text, kb)
-        return
-    prompt = (message.text or "").strip()
-    started = time.monotonic()
-    try:
-        ans = gemini_mod.ask_gemini(prompt, [])
-        ms = int((time.monotonic() - started) * 1000)
-        _log_event("🧪", f"Тест Gemini ОК ({ms} ms)")
-        text, kb = _ui(
-            "🧪", "GEMINI", f"{ms} ms", html.escape((ans or "")[:3000]),
-            [[_btn("🧪 Ещё тест", "ai_test"), _btn("◀️ Система", "sys")]],
-        )
-        _send_clean(message.chat.id, text, kb)
-    except Exception as e:  # noqa: BLE001
-        _log_event("⚠️", f"Ошибка теста Gemini: {e}")
-        text, kb = _ui(
-            "❌", "ОШИБКА GEMINI", "", f"<code>{html.escape(str(e))}</code>",
-            [[_btn("🔄 Повторить", "ai_test"), _btn("◀️ Система", "sys")]],
-        )
-        _send_clean(message.chat.id, text, kb)
-
-
-@bot.message_handler(func=_owner_in_state(ST_WAIT_NEW_FILE), content_types=["text"])
-def process_new_file_name(message: Message) -> None:
-    _track_msg(message.chat.id, message.message_id)
-    rel_path = (message.text or "").strip()
-    if _resolve_target(rel_path) is None:
-        text, _ = _ui("⛔", "ОШИБКА", "", "<i>Недопустимое имя файла.</i>")
-        _send_clean(message.chat.id, text, _kb_cancel("files:0"))
-        return
-    set_state(message.from_user.id, ST_WAIT_CODE, target_path=rel_path)
-    text, _ = _ui("➕", "НОВЫЙ ФАЙЛ", rel_path, "Пришлите содержимое текстом или документом.")
-    _send_clean(message.chat.id, text, _kb_cancel("files:0"))
-
-
-@bot.message_handler(func=_owner_in_state(ST_WAIT_CODE), content_types=["text"])
-def process_code_text(message: Message) -> None:
-    _track_msg(message.chat.id, message.message_id)
-    rel_path = get_state(message.from_user.id).get("target_path", "")
-    clear_state(message.from_user.id)
-    _apply_code(message.chat.id, rel_path, message.text or "")
-
-
-@bot.message_handler(func=_owner_in_state(ST_WAIT_RESET), content_types=["text"])
-def process_factory_reset(message: Message) -> None:
-    _track_msg(message.chat.id, message.message_id)
-    clear_state(message.from_user.id)
-    if (message.text or "").strip().lower() == "удалить":
-        storage.factory_reset()
-        _save_notes([])
-        _log_event("💥", "Выполнен полный сброс данных")
-        text, kb = render_stats("today", banner="💥 <i>Данные сброшены.</i>")
-        _send_clean(message.chat.id, text, kb)
-    else:
-        text, kb = render_system(banner="<i>Сброс отменён.</i>")
-        _send_clean(message.chat.id, text, kb)
-
-
-@bot.message_handler(func=is_owner, content_types=["document"])
-def handle_code_document(message: Message) -> None:
-    _track_msg(message.chat.id, message.message_id)
-    doc = message.document
-    if doc is None or not doc.file_name:
-        return
-    state_path = get_state(message.from_user.id).get("target_path")
-    clear_state(message.from_user.id)
-    rel_path = state_path or (message.caption or "").strip() or doc.file_name
-    if _resolve_target(rel_path) is None:
-        text, kb = _ui(
-            "🛡️", "ЗАЩИЩЕНО", rel_path,
-            f"<code>{html.escape(rel_path)}</code> нельзя перезаписывать.",
-            [[_btn("📁 К файлам", "files:0")]],
-        )
-        _send_clean(message.chat.id, text, kb)
-        return
-    file_info = bot.get_file(doc.file_id)
-    raw_bytes = bot.download_file(file_info.file_path)
-    try:
-        content = raw_bytes.decode("utf-8")
-    except UnicodeDecodeError:
-        text, kb = _ui("⛔", "ОШИБКА", "", "<i>Файл должен быть в UTF-8.</i>", [[_btn("📁 К файлам", "files:0")]])
-        _send_clean(message.chat.id, text, kb)
-        return
-    _apply_code(message.chat.id, rel_path, content)
-
-
-# ──────────────────────────── Добавление адресов ────────────────────────────
-
-def _finish_add(chat_id: int, user_id: int, email: str, note: str) -> None:
-    clear_state(user_id)
-    added = storage.add_sender(email, note, added_by=user_id)
-    if added:
-        _log_event("➕", f"Добавлен адрес: {email}")
-    banner = f"✅ <i>Добавлен: {html.escape(note or email)}</i>" if added else f"ℹ️ <i>Уже в списке: {html.escape(email)}</i>"
-    text, kb = render_senders_list(0, banner=banner)
-    _send_clean(chat_id, text, kb)
-
-
-def _handle_email_input(chat_id: int, user_id: int, raw_text: str) -> None:
-    parsed = parse_email_and_note(raw_text)
-    if parsed is None:
-        text, _ = _ui("➕", "НОВЫЙ АДРЕС", "", "Пример: <code>user@mail.ru Имя</code>")
-        _send_clean(chat_id, text, _kb_cancel("list:0"))
-        return
-    email, note = parsed
-    if note:
-        _finish_add(chat_id, user_id, email, note)
-        return
-    set_state(user_id, ST_NOTE, pending_email=email)
-    text, _ = _ui("✏️", "ПОДПИСЬ", email, "Пришлите имя или пропустите.")
-    _send_clean(chat_id, text, _kb_skip_note())
+@bot.message_handler(commands=["start", "menu", "help"], func=is_owner)
+def cmd_start(m: Message) -> None:
+    user_states.pop(m.from_user.id, None)
+    tmp = bot.send_message(m.chat.id, "…", reply_markup=ReplyKeyboardRemove())
+    _delete_msg(m.chat.id, tmp.message_id)
+    _send_clean(m.chat.id, *render_stats("today"))
 
 
 @bot.message_handler(func=_owner_in_state(ST_EMAIL), content_types=["text"])
-def process_email(message: Message) -> None:
-    _track_msg(message.chat.id, message.message_id)
-    _handle_email_input(message.chat.id, message.from_user.id, message.text or "")
+def on_email(m: Message) -> None:
+    parts = (m.text or "").strip().split(maxsplit=1)
+    if not parts or not _email_ok(parts[0].lower()):
+        _send_clean(m.chat.id, _screen("➕", "НОВЫЙ АДРЕС", "", "Пример: <code>user@mail.ru Имя</code>")[0], _kb_cancel("list:0"))
+        return
+    email, note = parts[0].lower(), (parts[1].strip() if len(parts) > 1 else "")
+    user_states.pop(m.from_user.id, None)
+    if note:
+        storage.add_sender(email, note, added_by=m.from_user.id)
+        logger.info("sender_added email=%s note=%r", email, note)
+        _send_clean(m.chat.id, *render_senders(0, toast=f"Добавлен: <code>{html.escape(email)}</code>"))
+    else:
+        user_states[m.from_user.id] = {"state": ST_NOTE, "email": email}
+        _send_clean(m.chat.id, _screen("✏️", "ПОДПИСЬ", email, "Пришлите имя или «-» без подписи.")[0], _kb_cancel("list:0"))
 
 
 @bot.message_handler(func=_owner_in_state(ST_NOTE), content_types=["text"])
-def process_note(message: Message) -> None:
-    _track_msg(message.chat.id, message.message_id)
-    user_id = message.from_user.id
-    email = get_state(user_id).get("pending_email")
-    note = (message.text or "").strip()
+def on_note(m: Message) -> None:
+    email = user_states.pop(m.from_user.id, {}).get("email", "")
+    note = "" if (m.text or "").strip() == "-" else (m.text or "").strip()
     if email:
-        _finish_add(message.chat.id, user_id, email, "" if note == "-" else note)
+        storage.add_sender(email, note, added_by=m.from_user.id)
+        logger.info("sender_added email=%s note=%r", email, note)
+    _send_clean(m.chat.id, *render_senders(0))
 
 
 @bot.message_handler(func=_owner_in_state(ST_EDIT_NOTE), content_types=["text"])
-def process_edit_note(message: Message) -> None:
-    _track_msg(message.chat.id, message.message_id)
-    user_id = message.from_user.id
-    sid = get_state(user_id).get("sender_id")
-    note = (message.text or "").strip()
-    clear_state(user_id)
-    if sid and storage.update_note(sid, "" if note == "-" else note):
-        text, kb = render_sender_card(sid, 0)
-        _send_clean(message.chat.id, text, kb)
+def on_edit_note(m: Message) -> None:
+    sid = user_states.pop(m.from_user.id, {}).get("sid", "")
+    note = "" if (m.text or "").strip() == "-" else (m.text or "").strip()
+    if sid and storage.update_note(sid, note):
+        _send_clean(m.chat.id, *render_sender_card(sid, 0))
     else:
-        text, kb = render_senders_list(0)
-        _send_clean(message.chat.id, text, kb)
+        _send_clean(m.chat.id, *render_senders(0))
+
+
+@bot.message_handler(func=_owner_in_state(ST_SEARCH), content_types=["text"])
+def on_search(m: Message) -> None:
+    user_states.pop(m.from_user.id, None)
+    q = (m.text or "").strip().lower()
+    rows = [
+        [_btn(f"👤 {v['note'] or v['email']}", f"card:{sid}:0")]
+        for sid, v in storage.load_senders().items()
+        if q in v["email"].lower() or q in (v.get("note") or "").lower()
+    ][:10]
+    rows.append([_btn("◀️ К адресам", "list:0")])
+    _send_clean(m.chat.id, *_screen("🔎", "ПОИСК", q, "<i>Результаты:</i>" if len(rows) > 1 else "<i>Ничего не найдено.</i>", rows))
+
+
+@bot.message_handler(func=_owner_in_state(ST_WAIT_AI_TEST), content_types=["text"])
+def on_ai_test(m: Message) -> None:
+    user_states.pop(m.from_user.id, None)
+    if gemini_mod is None:
+        _send_clean(m.chat.id, *_screen("🧪", "GEMINI", "ошибка", "Модуль gemini.py не найден.", [[_btn("◀️ Система", "sys")]]))
+        return
+    t0 = time.monotonic()
+    try:
+        ans = gemini_mod.ask((m.text or "").strip(), [])
+        ms = int((time.monotonic() - t0) * 1000)
+        logger.info("gemini_test_ok latency_ms=%d", ms)
+        _send_clean(m.chat.id, *_screen("🧪", "GEMINI", f"{ms} ms", html.escape(ans[:3000]), [[_btn("◀️ Система", "sys")]]))
+    except Exception as e:  # noqa: BLE001
+        logger.exception("gemini_test_failed")
+        _send_clean(m.chat.id, *_screen("❌", "ОШИБКА GEMINI", "", f"<code>{html.escape(str(e))}</code>", [[_btn("◀️ Система", "sys")]]))
+
+
+@bot.message_handler(func=_owner_in_state(ST_WAIT_NEW_FILE), content_types=["text"])
+def on_new_file(m: Message) -> None:
+    rel = (m.text or "").strip()
+    if _resolve_target(rel) is None:
+        user_states.pop(m.from_user.id, None)
+        _send_clean(m.chat.id, *_screen("⛔", "ОШИБКА", "", "Недопустимое имя файла.", [[_btn("📁 К файлам", "files:0")]]))
+        return
+    user_states[m.from_user.id] = {"state": ST_WAIT_CODE, "target": rel}
+    _send_clean(m.chat.id, _screen("➕", "НОВЫЙ ФАЙЛ", rel, "Пришлите содержимое текстом или файлом.")[0], _kb_cancel("files:0"))
+
+
+@bot.message_handler(func=_owner_in_state(ST_WAIT_CODE), content_types=["text"])
+def on_code(m: Message) -> None:
+    rel = user_states.pop(m.from_user.id, {}).get("target", "")
+    _apply_code(m.chat.id, rel, m.text or "")
+
+
+@bot.message_handler(func=_owner_in_state(ST_WAIT_RESET), content_types=["text"])
+def on_reset(m: Message) -> None:
+    user_states.pop(m.from_user.id, None)
+    if (m.text or "").strip().lower() == "удалить":
+        storage.factory_reset()
+        logger.warning("factory_reset_executed by=%d", m.from_user.id)
+        _send_clean(m.chat.id, *render_stats("today", toast="Данные сброшены."))
+    else:
+        _send_clean(m.chat.id, *render_system(toast="Сброс отменён."))
+
+
+@bot.message_handler(func=is_owner, content_types=["document"])
+def on_doc(m: Message) -> None:
+    doc = m.document
+    if not doc or not doc.file_name:
+        return
+    rel = user_states.pop(m.from_user.id, {}).get("target") or (m.caption or "").strip() or doc.file_name
+    raw = bot.download_file(bot.get_file(doc.file_id).file_path)
+    try:
+        content = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        _send_clean(m.chat.id, *_screen("⛔", "ОШИБКА", "", "Нужен UTF-8.", [[_btn("📁 К файлам", "files:0")]]))
+        return
+    _apply_code(m.chat.id, rel, content)
 
 
 # ──────────────────────────── Callback-кнопки ────────────────────────────
 
 @bot.callback_query_handler(func=_cb("noop", exact=True))
-def cb_noop(call: CallbackQuery) -> None:
-    bot.answer_callback_query(call.id)
-
-
-@bot.callback_query_handler(func=_cb("cancel", exact=True))
-def cb_cancel(call: CallbackQuery) -> None:
-    clear_state(call.from_user.id)
-    text, kb = render_stats("today")
-    _edit(call, text, kb)
-
-
-@bot.callback_query_handler(func=_cb("add", exact=True))
-def cb_add(call: CallbackQuery) -> None:
-    set_state(call.from_user.id, ST_EMAIL)
-    text, _ = _ui("➕", "НОВЫЙ АДРЕС", "", "<code>user@mail.ru Имя</code>")
-    _edit(call, text, _kb_cancel("list:0"))
-
-
-@bot.callback_query_handler(func=_cb("bulk_import", exact=True))
-def cb_bulk_import(call: CallbackQuery) -> None:
-    set_state(call.from_user.id, ST_BULK_IMPORT)
-    text, _ = _ui(
-        "📥", "МАССОВЫЙ ИМПОРТ", "",
-        "Пришлите список (каждый с новой строки):\n<code>a@mail.ru Аня\nb@gmail.com Боб</code>",
-    )
-    _edit(call, text, _kb_cancel("list:0"))
-
-
-@bot.callback_query_handler(func=_cb("search", exact=True))
-def cb_search(call: CallbackQuery) -> None:
-    set_state(call.from_user.id, ST_WAIT_SEARCH)
-    text, _ = _ui("🔎", "ПОИСК", "адреса, история, заметки", "Введите слово, e-mail или фрагмент.")
-    _edit(call, text, _kb_cancel("list:0"))
-
-
-@bot.callback_query_handler(func=_cb("skipnote", exact=True))
-def cb_skip_note(call: CallbackQuery) -> None:
-    email = get_state(call.from_user.id).get("pending_email")
-    bot.answer_callback_query(call.id)
-    if email:
-        _finish_add(call.message.chat.id, call.from_user.id, email, "")
+def cb_noop(c: CallbackQuery) -> None:
+    bot.answer_callback_query(c.id)
 
 
 @bot.callback_query_handler(func=_cb("st:"))
-def cb_stats(call: CallbackQuery) -> None:
-    clear_state(call.from_user.id)
-    period = call.data.split(":")[1]
-    text, kb = render_stats(period if period in PERIOD_DAYS else "today")
-    _edit(call, text, kb)
-
-
-@bot.callback_query_handler(func=_cb("hrs:"))
-def cb_hours(call: CallbackQuery) -> None:
-    period = call.data.split(":")[1]
-    text, kb = render_hours(period if period in PERIOD_DAYS else "today")
-    _edit(call, text, kb)
-
-
-@bot.callback_query_handler(func=_cb("top:"))
-def cb_top(call: CallbackQuery) -> None:
-    _, period, page = call.data.split(":")
-    text, kb = render_top(period if period in PERIOD_DAYS else "today", int(page))
-    _edit(call, text, kb)
+def cb_st(c: CallbackQuery) -> None:
+    user_states.pop(c.from_user.id, None)
+    _edit(c, *render_stats(c.data.split(":", 1)[1]))
 
 
 @bot.callback_query_handler(func=_cb("list:"))
-def cb_list(call: CallbackQuery) -> None:
-    clear_state(call.from_user.id)
-    page = int(call.data.split(":")[1])
-    text, kb = render_senders_list(page)
-    _edit(call, text, kb)
+def cb_list(c: CallbackQuery) -> None:
+    user_states.pop(c.from_user.id, None)
+    _edit(c, *render_senders(int(c.data.split(":", 1)[1])))
+
+
+@bot.callback_query_handler(func=_cb("add", exact=True))
+def cb_add(c: CallbackQuery) -> None:
+    user_states[c.from_user.id] = {"state": ST_EMAIL}
+    _edit(c, _screen("➕", "НОВЫЙ АДРЕС", "", "<code>user@mail.ru Имя</code>")[0], _kb_cancel("list:0"))
+
+
+@bot.callback_query_handler(func=_cb("search", exact=True))
+def cb_search(c: CallbackQuery) -> None:
+    user_states[c.from_user.id] = {"state": ST_SEARCH}
+    _edit(c, _screen("🔎", "ПОИСК", "", "Введите часть e-mail или подписи:")[0], _kb_cancel("list:0"))
 
 
 @bot.callback_query_handler(func=_cb("card:"))
-def cb_card(call: CallbackQuery) -> None:
-    clear_state(call.from_user.id)
-    _, sid, page = call.data.split(":")
-    text, kb = render_sender_card(sid, int(page))
-    _edit(call, text, kb)
-
-
-@bot.callback_query_handler(func=_cb("expmd:"))
-def cb_export_md(call: CallbackQuery) -> None:
-    sid = call.data.split(":", 1)[1]
-    item = storage.load_senders().get(sid)
-    if item is None:
-        bot.answer_callback_query(call.id, "Адрес не найден", show_alert=True)
-        return
-    entries = storage.load_history().get(item["email"], [])
-    buf = _build_sender_md(item["email"], item.get("note", ""), entries)
-    bot.answer_callback_query(call.id, "Готовлю Markdown…")
-    sent = bot.send_document(call.message.chat.id, (f"history_{sid}.md", buf), caption=f"📄 {item['email']}")
-    _track_msg(call.message.chat.id, sent.message_id)
+def cb_card(c: CallbackQuery) -> None:
+    _, sid, page = c.data.split(":")
+    _edit(c, *render_sender_card(sid, int(page)))
 
 
 @bot.callback_query_handler(func=_cb("ent:"))
-def cb_entry(call: CallbackQuery) -> None:
-    _, sid, idx = call.data.split(":")
-    text, kb = render_entry(sid, int(idx))
-    _edit(call, text, kb)
+def cb_ent(c: CallbackQuery) -> None:
+    _, sid, idx = c.data.split(":")
+    item = storage.load_senders().get(sid)
+    if not item:
+        _edit(c, *render_senders(0))
+        return
+    history = list(reversed(storage.load_history().get(item["email"], [])))
+    if 0 <= int(idx) < len(history):
+        e = history[int(idx)]
+        body = f"<b>Запрос</b>\n{html.escape((e.get('request') or '')[:1600])}\n\n<b>Ответ</b>\n{html.escape((e.get('response') or '')[:1600])}"
+        _edit(c, *_screen("📄", "ЗАПИСЬ", _fmt_ts(e.get("timestamp", "")), body, [[_btn("◀️ Назад", f"card:{sid}:0")]]))
+    else:
+        bot.answer_callback_query(c.id, "Не найдена")
 
 
 @bot.callback_query_handler(func=_cb("edit:"))
-def cb_edit_note(call: CallbackQuery) -> None:
-    sid = call.data.split(":", 1)[1]
-    item = storage.load_senders().get(sid)
-    if item is None:
-        text, kb = render_senders_list(0)
-        _edit(call, text, kb, answer_text="Не найден", show_alert=True)
-        return
-    set_state(call.from_user.id, ST_EDIT_NOTE, sender_id=sid)
-    text, _ = _ui("✏️", "ПОДПИСЬ", item["email"], "Введите новое имя или «-» для сброса.")
-    _edit(call, text, _kb_cancel(f"card:{sid}:0"))
-
-
-@bot.callback_query_handler(func=_cb("del_yes:"))
-def cb_delete_confirmed(call: CallbackQuery) -> None:
-    sid = call.data.split(":", 1)[1]
-    removed = storage.remove_sender(sid)
-    if removed:
-        _log_event("🗑", f"Удалён адрес: {removed}")
-    text, kb = render_senders_list(0, banner="🗑 <i>Адрес удалён.</i>")
-    _edit(call, text, kb, answer_text="Удалён")
+def cb_edit(c: CallbackQuery) -> None:
+    sid = c.data.split(":", 1)[1]
+    user_states[c.from_user.id] = {"state": ST_EDIT_NOTE, "sid": sid}
+    _edit(c, _screen("✏️", "ПОДПИСЬ", "", "Введите новое имя или «-» для сброса:")[0], _kb_cancel(f"card:{sid}:0"))
 
 
 @bot.callback_query_handler(func=_cb("del:"))
-def cb_delete_ask(call: CallbackQuery) -> None:
-    sid = call.data.split(":", 1)[1]
+def cb_del_ask(c: CallbackQuery) -> None:
+    sid = c.data.split(":", 1)[1]
     item = storage.load_senders().get(sid)
-    if item is None:
+    if not item:
         return
-    text, kb = _ui(
-        "🗑", "УДАЛИТЬ АДРЕС", "", f"<code>{html.escape(item['email'])}</code>",
-        [[_btn("✅ Удалить", f"del_yes:{sid}"), _btn("↩️ Отмена", f"card:{sid}:0")]],
-    )
-    _edit(call, text, kb)
+    _edit(c, *_screen("🗑", "УДАЛИТЬ", "", f"<code>{html.escape(item['email'])}</code>", [[_btn("✅ Удалить", f"del_yes:{sid}"), _btn("↩️ Отмена", f"card:{sid}:0")]]))
 
 
-@bot.callback_query_handler(func=_cb("sys", exact=True))
-def cb_sys(call: CallbackQuery) -> None:
-    clear_state(call.from_user.id)
-    text, kb = render_system()
-    _edit(call, text, kb)
+@bot.callback_query_handler(func=_cb("del_yes:"))
+def cb_del_yes(c: CallbackQuery) -> None:
+    removed = storage.remove_sender(c.data.split(":", 1)[1])
+    if removed:
+        storage.forget_notified(removed)
+        logger.info("sender_removed email=%s", removed)
+    _edit(c, *render_senders(0, toast=f"Удалён: <code>{html.escape(removed or '')}</code>"), answer_text="Удалён")
 
 
-@bot.callback_query_handler(func=_cb("status", exact=True))
-def cb_status(call: CallbackQuery) -> None:
-    text, kb = render_status()
-    _edit(call, text, kb)
-
-
-@bot.callback_query_handler(func=_cb("ai_test", exact=True))
-def cb_ai_test(call: CallbackQuery) -> None:
-    set_state(call.from_user.id, ST_WAIT_AI_TEST)
-    text, _ = _ui("🧪", "ТЕСТ GEMINI", "", "Отправьте короткий запрос для проверки.")
-    _edit(call, text, _kb_cancel("sys"))
-
-
-# ── Заметки и логи ──
-
-@bot.callback_query_handler(func=_cb("notes:"))
-def cb_notes(call: CallbackQuery) -> None:
-    page = int(call.data.split(":", 1)[1])
-    text, kb = render_notes(page)
-    _edit(call, text, kb)
-
-
-@bot.callback_query_handler(func=_cb("note_add", exact=True))
-def cb_note_add(call: CallbackQuery) -> None:
-    set_state(call.from_user.id, ST_WAIT_OWNER_NOTE)
-    text, _ = _ui("🗒", "НОВАЯ ЗАМЕТКА", "", "Отправьте текст заметки:")
-    _edit(call, text, _kb_cancel("notes:0"))
-
-
-@bot.callback_query_handler(func=_cb("note_del:"))
-def cb_note_del(call: CallbackQuery) -> None:
-    idx = int(call.data.split(":", 1)[1])
-    notes = _load_notes()
-    if 0 <= idx < len(notes):
-        notes.pop(idx)
-        _save_notes(notes)
-    text, kb = render_notes(0)
-    _edit(call, text, kb, answer_text="Удалена")
-
-
-@bot.callback_query_handler(func=_cb("logs:"))
-def cb_logs(call: CallbackQuery) -> None:
-    page = int(call.data.split(":", 1)[1])
-    text, kb = render_logs(page)
-    _edit(call, text, kb)
-
-
-@bot.callback_query_handler(func=_cb("logs_clear", exact=True))
-def cb_logs_clear(call: CallbackQuery) -> None:
-    _event_logs.clear()
-    text, kb = render_logs(0)
-    _edit(call, text, kb, answer_text="Логи очищены")
-
-
-# ── Файловый менеджер ──
-
-@bot.callback_query_handler(func=_cb("files:"))
-def cb_files(call: CallbackQuery) -> None:
-    clear_state(call.from_user.id)
-    page = int(call.data.split(":", 1)[1])
-    text, kb = render_files(page)
-    _edit(call, text, kb)
-
-
-@bot.callback_query_handler(func=_cb("fview:"))
-def cb_file_view(call: CallbackQuery) -> None:
-    clear_state(call.from_user.id)
-    rel_path = call.data.split(":", 1)[1]
-    text, kb = render_file_card(rel_path)
-    _edit(call, text, kb)
-
-
-@bot.callback_query_handler(func=_cb("fcat:"))
-def cb_file_cat(call: CallbackQuery) -> None:
-    rel_path = call.data.split(":", 1)[1]
-    target = _resolve_target(rel_path)
-    if target is None or not target.is_file():
-        bot.answer_callback_query(call.id, "Защищён или не найден", show_alert=True)
+@bot.callback_query_handler(func=_cb("ban_ask:"))
+def cb_ban_ask(c: CallbackQuery) -> None:
+    sid = c.data.split(":", 1)[1]
+    item = storage.load_senders().get(sid)
+    if not item:
         return
-    try:
-        with target.open("r", encoding="utf-8") as f:
-            snippet = f.read(CODE_PREVIEW_LIMIT + 1)
-    except UnicodeDecodeError:
-        bot.answer_callback_query(call.id, "Не UTF-8", show_alert=True)
-        return
-    more = "\n…" if len(snippet) > CODE_PREVIEW_LIMIT else ""
-    snippet = snippet[:CODE_PREVIEW_LIMIT]
-    text, kb = _ui(
-        "👁", html.escape(rel_path), "код",
-        f"<pre><code>{html.escape(snippet)}{more}</code></pre>",
-        [[_btn("📥 Скачать", f"fget:{rel_path}"), _btn("◀️ Назад", f"fview:{rel_path}")]],
-    )
-    _edit(call, text, kb)
+    _edit(c, *_screen("🚫", "ЗАБАНИТЬ", "", f"<code>{html.escape(item['email'])}</code>", [[_btn("🚫 Забанить", f"ban_yes:{sid}"), _btn("↩️ Отмена", f"card:{sid}:0")]]))
 
 
-@bot.callback_query_handler(func=_cb("fget:"))
-def cb_file_get(call: CallbackQuery) -> None:
-    rel_path = call.data.split(":", 1)[1]
-    target = _resolve_target(rel_path)
-    if target is None or not target.is_file():
-        bot.answer_callback_query(call.id, "Защищён или не найден", show_alert=True)
-        return
-    bot.answer_callback_query(call.id, "Отправляю…")
-    with target.open("rb") as f:
-        sent = bot.send_document(call.message.chat.id, f, caption=f"📄 {rel_path}")
-        _track_msg(call.message.chat.id, sent.message_id)
+@bot.callback_query_handler(func=_cb("ban_yes:"))
+def cb_ban_yes(c: CallbackQuery) -> None:
+    sid = c.data.split(":", 1)[1]
+    item = storage.load_senders().get(sid)
+    if item:
+        storage.remove_sender(sid)
+        storage.ban_sender(item["email"], "Заблокирован из карточки")
+        storage.forget_notified(item["email"])
+        logger.info("sender_banned email=%s", item["email"])
+    _edit(c, *render_senders(0, toast="Адрес забанен."), answer_text="Забанен")
 
-
-@bot.callback_query_handler(func=_cb("fedit:"))
-def cb_file_edit(call: CallbackQuery) -> None:
-    rel_path = call.data.split(":", 1)[1]
-    if _resolve_target(rel_path) is None:
-        bot.answer_callback_query(call.id, "Файл защищён", show_alert=True)
-        return
-    set_state(call.from_user.id, ST_WAIT_CODE, target_path=rel_path)
-    text, _ = _ui("✏️", "ОБНОВИТЬ", rel_path, "Пришлите новый код текстом или документом.")
-    _edit(call, text, _kb_cancel(f"fview:{rel_path}"))
-
-
-@bot.callback_query_handler(func=_cb("fnew", exact=True))
-def cb_file_new(call: CallbackQuery) -> None:
-    set_state(call.from_user.id, ST_WAIT_NEW_FILE)
-    text, _ = _ui("➕", "НОВЫЙ ФАЙЛ", "", "Введите имя (например, <code>notes.txt</code>).")
-    _edit(call, text, _kb_cancel("files:0"))
-
-
-@bot.callback_query_handler(func=_cb("fdel:"))
-def cb_file_del_ask(call: CallbackQuery) -> None:
-    rel_path = call.data.split(":", 1)[1]
-    if _resolve_target(rel_path) is None:
-        bot.answer_callback_query(call.id, "Файл защищён", show_alert=True)
-        return
-    text, kb = _ui(
-        "🗑", "УДАЛИТЬ ФАЙЛ", rel_path, "<i>Бэкап сохранится автоматически.</i>",
-        [[_btn("✅ Удалить", f"fdel_yes:{rel_path}"), _btn("↩️ Отмена", f"fview:{rel_path}")]],
-    )
-    _edit(call, text, kb)
-
-
-@bot.callback_query_handler(func=_cb("fdel_yes:"))
-def cb_file_del_yes(call: CallbackQuery) -> None:
-    rel_path = call.data.split(":", 1)[1]
-    target = _resolve_target(rel_path)
-    if target and target.is_file():
-        _backup_file(target)
-        target.unlink()
-        _log_event("🗑", f"Удалён файл: {rel_path}")
-    text, kb = render_files(0, banner=f"🗑 <i>Удалён: {html.escape(rel_path)}</i>")
-    _edit(call, text, kb, answer_text="Удалён")
-
-
-@bot.callback_query_handler(func=_cb("rollback:"))
-def cb_rollback(call: CallbackQuery) -> None:
-    rel_path = call.data.split(":", 1)[1]
-    target = _resolve_target(rel_path)
-    backup_path = _backup_path_for(target) if target else None
-    if target and backup_path and backup_path.is_file():
-        shutil.copy2(backup_path, target)
-        _log_event("↩️", f"Откат файла: {rel_path}")
-        text, kb = render_file_card(rel_path, banner="↩️ <i>Восстановлен из бэкапа.</i>")
-        _edit(call, text, kb, answer_text="Восстановлен")
-    else:
-        bot.answer_callback_query(call.id, "Бэкап не найден", show_alert=True)
-
-
-# ── Бан-лист, экспорты, чистка ──
 
 @bot.callback_query_handler(func=_cb("bans:"))
-def cb_bans(call: CallbackQuery) -> None:
-    page = int(call.data.split(":", 1)[1])
-    text, kb = render_ban_list(page)
-    _edit(call, text, kb)
+def cb_bans(c: CallbackQuery) -> None:
+    _edit(c, *render_ban_list(int(c.data.split(":", 1)[1])))
 
 
 @bot.callback_query_handler(func=_cb("unban:"))
-def cb_unban(call: CallbackQuery) -> None:
-    sid = call.data.split(":", 1)[1]
-    target_email = next((e for e in storage.get_banned_set() if storage.sender_id(e) == sid), None)
-    if not target_email:
-        text, kb = render_ban_list(0)
-        _edit(call, text, kb, answer_text="Уже разблокирован")
-        return
-    storage.unban_sender(target_email)
-    _log_event("🔓", f"Разблокирован: {target_email}")
-    text, kb = render_ban_list(0, banner=f"🔓 <i>Разблокирован: {html.escape(target_email)}</i>")
-    _edit(call, text, kb, answer_text="Разблокирован")
+def cb_unban(c: CallbackQuery) -> None:
+    sid = c.data.split(":", 1)[1]
+    target = next((e for e in storage.get_banned_set() if storage.sender_id(e) == sid), None)
+    if target:
+        storage.unban_sender(target)
+        logger.info("sender_unbanned email=%s", target)
+    _edit(c, *render_ban_list(0, toast="Разблокирован."), answer_text="OK")
 
 
 @bot.callback_query_handler(func=_cb("unban_add:"))
-def cb_unban_add(call: CallbackQuery) -> None:
-    sid = call.data.split(":", 1)[1]
-    target_email = next((e for e in storage.get_banned_set() if storage.sender_id(e) == sid), None)
-    if not target_email:
-        text, kb = render_ban_list(0)
-        _edit(call, text, kb, answer_text="Уже разблокирован")
+def cb_unban_add(c: CallbackQuery) -> None:
+    sid = c.data.split(":", 1)[1]
+    target = next((e for e in storage.get_banned_set() if storage.sender_id(e) == sid), None)
+    if target:
+        storage.unban_sender(target)
+        storage.add_sender(target, "", added_by=c.from_user.id)
+        logger.info("sender_unbanned_and_added email=%s", target)
+    _edit(c, *render_ban_list(0, toast="Возвращён в доверенные."), answer_text="OK")
+
+
+@bot.callback_query_handler(func=_cb("sys", exact=True))
+def cb_sys(c: CallbackQuery) -> None:
+    user_states.pop(c.from_user.id, None)
+    _edit(c, *render_system())
+
+
+@bot.callback_query_handler(func=_cb("main_start", exact=True))
+def cb_main_start(c: CallbackQuery) -> None:
+    _, msg = _start_main()
+    _edit(c, *render_system(toast=msg), answer_text=msg)
+
+
+@bot.callback_query_handler(func=_cb("main_stop", exact=True))
+def cb_main_stop(c: CallbackQuery) -> None:
+    _, msg = _stop_main()
+    _edit(c, *render_system(toast=msg), answer_text=msg)
+
+
+@bot.callback_query_handler(func=_cb("logs", exact=True))
+def cb_logs(c: CallbackQuery) -> None:
+    _edit(c, *render_logs())
+
+
+@bot.callback_query_handler(func=_cb("log_get", exact=True))
+def cb_log_get(c: CallbackQuery) -> None:
+    if storage.LOG_FILE.is_file() and storage.LOG_FILE.stat().st_size > 0:
+        with storage.LOG_FILE.open("rb") as f:
+            bot.send_document(c.message.chat.id, f, caption="🧾 data/app.log")
+        bot.answer_callback_query(c.id, "Отправлено")
+    else:
+        bot.answer_callback_query(c.id, "Лог пуст", show_alert=True)
+
+
+@bot.callback_query_handler(func=_cb("log_clear", exact=True))
+def cb_log_clear(c: CallbackQuery) -> None:
+    storage.LOG_FILE.write_text("", encoding="utf-8")
+    logger.info("log_cleared by=%d", c.from_user.id)
+    _edit(c, *render_logs(toast="Лог очищен."), answer_text="Очищено")
+
+
+@bot.callback_query_handler(func=_cb("files:"))
+def cb_files(c: CallbackQuery) -> None:
+    _edit(c, *render_files(int(c.data.split(":", 1)[1]), only_data=False))
+
+
+@bot.callback_query_handler(func=_cb("data:"))
+def cb_data(c: CallbackQuery) -> None:
+    _edit(c, *render_files(int(c.data.split(":", 1)[1]), only_data=True))
+
+
+@bot.callback_query_handler(func=_cb("fview:"))
+def cb_fview(c: CallbackQuery) -> None:
+    _edit(c, *render_file_card(c.data.split(":", 1)[1]))
+
+
+@bot.callback_query_handler(func=_cb("fcat:"))
+def cb_fcat(c: CallbackQuery) -> None:
+    rel = c.data.split(":", 1)[1]
+    t = _resolve_target(rel)
+    if not t or not t.is_file():
+        bot.answer_callback_query(c.id, "Недоступно", show_alert=True)
         return
-    storage.unban_sender(target_email)
-    storage.add_sender(target_email, "", added_by=call.from_user.id)
-    _log_event("✅", f"Разбанен и добавлен: {target_email}")
-    text, kb = render_ban_list(0, banner=f"✅ <i>Добавлен в доверенные: {html.escape(target_email)}</i>")
-    _edit(call, text, kb, answer_text="Добавлен")
+    snippet = t.read_text(encoding="utf-8", errors="replace")[:CODE_PREVIEW_LIMIT]
+    _edit(c, *_screen("👁", html.escape(rel), "", f"<pre><code>{html.escape(snippet)}</code></pre>", [[_btn("◀️ Назад", f"fview:{rel}")]]))
 
 
-@bot.callback_query_handler(func=_cb("backup_zip", exact=True))
-def cb_backup_zip(call: CallbackQuery) -> None:
-    bot.answer_callback_query(call.id, "Готовлю ZIP…")
-    buf = _build_data_backup_zip()
-    stamp = datetime.now().strftime("%Y%m%d_%H%M")
-    sent = bot.send_document(call.message.chat.id, (f"email_tunnel_data_{stamp}.zip", buf), caption="📦 data/*.json")
-    _track_msg(call.message.chat.id, sent.message_id)
+@bot.callback_query_handler(func=_cb("fget:"))
+def cb_fget(c: CallbackQuery) -> None:
+    rel = c.data.split(":", 1)[1]
+    t = _resolve_target(rel)
+    if t and t.is_file():
+        with t.open("rb") as f:
+            bot.send_document(c.message.chat.id, f, caption=rel)
+    bot.answer_callback_query(c.id)
+
+
+@bot.callback_query_handler(func=_cb("fedit:"))
+def cb_fedit(c: CallbackQuery) -> None:
+    rel = c.data.split(":", 1)[1]
+    user_states[c.from_user.id] = {"state": ST_WAIT_CODE, "target": rel}
+    _edit(c, _screen("✏️", "ОБНОВИТЬ", rel, "Пришлите новый код текстом или файлом.")[0], _kb_cancel(f"fview:{rel}"))
+
+
+@bot.callback_query_handler(func=_cb("fnew", exact=True))
+def cb_fnew(c: CallbackQuery) -> None:
+    user_states[c.from_user.id] = {"state": ST_WAIT_NEW_FILE}
+    _edit(c, _screen("➕", "НОВЫЙ ФАЙЛ", "", "Введите имя файла:")[0], _kb_cancel("files:0"))
+
+
+@bot.callback_query_handler(func=_cb("fdel:"))
+def cb_fdel(c: CallbackQuery) -> None:
+    rel = c.data.split(":", 1)[1]
+    in_data = rel.replace("\\", "/").startswith("data/")
+    _edit(c, *_screen("🗑", "УДАЛИТЬ", rel, "Файл будет удалён без бэкапа.", [[_btn("✅ Удалить", f"fdel_yes:{rel}"), _btn("↩️ Отмена", f"fview:{rel}")]]))
+
+
+@bot.callback_query_handler(func=_cb("fdel_yes:"))
+def cb_fdel_yes(c: CallbackQuery) -> None:
+    rel = c.data.split(":", 1)[1]
+    in_data = rel.replace("\\", "/").startswith("data/")
+    t = _resolve_target(rel)
+    if t and t.is_file():
+        try:
+            t.unlink()
+            logger.info("file_deleted path=%s", rel)
+            toast = f"Удалён: <code>{html.escape(rel)}</code>"
+        except OSError as e:
+            logger.exception("file_delete_failed path=%s", rel)
+            toast = f"Ошибка: <code>{html.escape(str(e))}</code>"
+    else:
+        toast = "Файл не найден или защищён."
+    _edit(c, *render_files(0, only_data=in_data, toast=toast))
+
+
+@bot.callback_query_handler(func=_cb("ai_test", exact=True))
+def cb_ai_test(c: CallbackQuery) -> None:
+    user_states[c.from_user.id] = {"state": ST_WAIT_AI_TEST}
+    _edit(c, _screen("🧪", "ТЕСТ GEMINI", "", "Отправьте короткий запрос:")[0], _kb_cancel("sys"))
 
 
 @bot.callback_query_handler(func=_cb("export_csv", exact=True))
-def cb_export_csv(call: CallbackQuery) -> None:
-    bot.answer_callback_query(call.id, "Готовлю CSV…")
-    buf = _build_history_csv()
-    stamp = datetime.now().strftime("%Y%m%d_%H%M")
-    sent = bot.send_document(call.message.chat.id, (f"email_tunnel_history_{stamp}.csv", buf), caption="📊 История (CSV)")
-    _track_msg(call.message.chat.id, sent.message_id)
+def cb_csv(c: CallbackQuery) -> None:
+    sbuf = io.StringIO()
+    w = csv.writer(sbuf)
+    w.writerow(["timestamp", "sender", "status", "latency_ms", "subject", "request", "response"])
+    for email, entries in storage.load_history().items():
+        for e in entries:
+            w.writerow([e.get("timestamp", ""), email, e.get("status", ""), e.get("latency_ms", 0), e.get("subject", ""), e.get("request", ""), e.get("response", "")])
+    bot.send_document(c.message.chat.id, (f"history_{datetime.now():%Y%m%d_%H%M}.csv", io.BytesIO(sbuf.getvalue().encode("utf-8-sig"))))
+    bot.answer_callback_query(c.id, "Готово")
 
 
 @bot.callback_query_handler(func=_cb("prune_ask", exact=True))
-def cb_prune_ask(call: CallbackQuery) -> None:
-    text, kb = _ui(
-        "🧹", "ЧИСТКА ИСТОРИИ", ">30 дней",
-        "Удалить записи старше <b>30 дней</b>?\n<i>Адреса и статистика останутся.</i>",
-        [[_btn("✅ Очистить", "prune_yes"), _btn("↩️ Отмена", "sys")]],
-    )
-    _edit(call, text, kb)
+def cb_prune_ask(c: CallbackQuery) -> None:
+    _edit(c, *_screen("🧹", "ЧИСТКА", ">30 дн", "Удалить историю старше 30 дней?", [[_btn("✅ Очистить", "prune_yes"), _btn("↩️ Отмена", "sys")]]))
 
 
 @bot.callback_query_handler(func=_cb("prune_yes", exact=True))
-def cb_prune_yes(call: CallbackQuery) -> None:
-    removed = _prune_old_history(30)
-    _log_event("🧹", f"Очистка истории: удалено {removed}")
-    text, kb = render_system(banner=f"🧹 <i>Удалено старых записей: {removed}</i>")
-    _edit(call, text, kb, answer_text=f"Удалено: {removed}")
+def cb_prune_yes(c: CallbackQuery) -> None:
+    n = storage.prune_history(30)
+    logger.info("history_pruned count=%d", n)
+    _edit(c, *render_system(toast=f"Удалено записей: {n}"))
 
 
 @bot.callback_query_handler(func=_cb("factory_ask", exact=True))
-def cb_factory_ask(call: CallbackQuery) -> None:
-    set_state(call.from_user.id, ST_WAIT_RESET)
-    text, _ = _ui(
-        "💥", "СБРОС ДАННЫХ", "",
-        "Будут удалены адреса, история, статистика, бан-лист, заметки и очереди.\n\n"
-        "Для подтверждения введите: <code>удалить</code>",
-    )
-    _edit(call, text, _kb_cancel("sys"))
+def cb_factory(c: CallbackQuery) -> None:
+    user_states[c.from_user.id] = {"state": ST_WAIT_RESET}
+    _edit(c, _screen("💥", "СБРОС ДАННЫХ", "", "Введите <code>удалить</code> для подтверждения.")[0], _kb_cancel("sys"))
 
-
-# ── Быстрое добавление / отклонение ──
 
 @bot.callback_query_handler(func=_cb("quickadd:"))
-def cb_quick_add(call: CallbackQuery) -> None:
-    token = call.data.split(":", 1)[1]
+def cb_quickadd(c: CallbackQuery) -> None:
+    token = c.data.split(":", 1)[1]
     info = storage.get_pending_add_info(token)
-    if not info or not info.get("email"):
-        bot.answer_callback_query(call.id, "Предложение устарело", show_alert=True)
+    if info and info.get("email"):
+        storage.add_sender(info["email"], "", added_by=c.from_user.id)
+        storage.clear_pending_add(token)
+        logger.info("sender_quick_added email=%s", info["email"])
+        _edit(c, *render_senders(0, toast=f"Добавлен: <code>{html.escape(info['email'])}</code>"), answer_text="Добавлен")
         return
-
-    email = info["email"]
-    added = storage.add_sender(email, "", added_by=call.from_user.id)
-    storage.clear_pending_add(token)
-    if added:
-        _log_event("✅", f"Одобрен отправитель: {email}")
-    banner = f"✅ <i>Добавлен: {html.escape(email)}</i>" if added else f"ℹ️ <i>Уже в списке: {html.escape(email)}</i>"
-    text, kb = render_senders_list(0, banner=banner)
-    _edit(call, text, kb, answer_text="✅ Добавлен" if added else "Уже в списке")
+    bot.answer_callback_query(c.id, "Запрос устарел", show_alert=True)
 
 
 @bot.callback_query_handler(func=_cb("quickban:"))
-def cb_quick_ban(call: CallbackQuery) -> None:
-    token = call.data.split(":", 1)[1]
+def cb_quickban(c: CallbackQuery) -> None:
+    token = c.data.split(":", 1)[1]
     info = storage.get_pending_add_info(token)
-    if not info or not info.get("email"):
-        bot.answer_callback_query(call.id, "Предложение устарело", show_alert=True)
+    if info and info.get("email"):
+        storage.ban_sender(info["email"], "Отклонён владельцем")
+        storage.enqueue_pending_reject(info["email"], info.get("subject", ""))
+        storage.clear_pending_add(token)
+        logger.info("sender_quick_banned email=%s", info["email"])
+        _edit(c, *_screen("🚫", "ЗАБЛОКИРОВАН", "", f"<code>{html.escape(info['email'])}</code>\n<i>Письмо об отказе в очереди.</i>", [[_btn("OK", "st:today")]]))
         return
-
-    email = info["email"]
-    subject = info.get("subject", "")
-    storage.ban_sender(email, "Отклонён владельцем")
-    storage.enqueue_pending_reject(email, subject)
-    storage.clear_pending_add(token)
-    _log_event("🚫", f"Отклонён и забанен: {email}")
-
-    text, kb = _ui(
-        "🚫", "ЗАБЛОКИРОВАН", "",
-        f"<code>{html.escape(email)}</code>\n<i>Письмо об отказе поставлено в очередь.</i>",
-        [[_btn("OK", "noop")]],
-        with_dock=False,
-    )
-    _edit(call, text, kb, answer_text="Заблокирован")
+    bot.answer_callback_query(c.id, "Запрос устарел", show_alert=True)
 
 
-# ──────────────────────────── Заглушки ────────────────────────────
-
-@bot.message_handler(func=is_owner, content_types=["text"])
-def fallback_owner_text(message: Message) -> None:
-    _track_msg(message.chat.id, message.message_id)
-    parsed = parse_email_and_note(message.text or "")
-    if parsed:
-        _finish_add(message.chat.id, message.from_user.id, *parsed)
-        return
-    text, kb = render_stats("today")
-    _send_clean(message.chat.id, text, kb)
-
-
-@bot.callback_query_handler(func=is_owner)
-def fallback_owner_cb(call: CallbackQuery) -> None:
-    bot.answer_callback_query(call.id, "Кнопка устарела.")
-
-
-@bot.message_handler(func=lambda m: True, content_types=["text", "photo", "document", "sticker", "voice"])
-def deny_msg(message: Message) -> None:
-    bot.send_message(message.chat.id, "⛔ Доступ ограничен.")
-
-
-@bot.callback_query_handler(func=lambda c: True)
-def deny_cb(call: CallbackQuery) -> None:
-    bot.answer_callback_query(call.id, "⛔ Доступ ограничен", show_alert=True)
+@bot.message_handler(func=lambda m: True)
+def deny_msg(m: Message) -> None:
+    bot.send_message(m.chat.id, "⛔ Доступ ограничен.")
 
 
 def main() -> None:
     bot.delete_webhook(drop_pending_updates=True)
-    _log_event("🚀", "Бот запущен")
+    _start_main()
     threading.Thread(target=_pending_watcher, daemon=True).start()
-    logger.info("Бот запущен (без PIN-кода).")
-    bot.infinity_polling()
+    logger.info("bot_started owner_id=%s", OWNER_ID)
+    print("Сервер запущен", flush=True)
+    try:
+        bot.infinity_polling(logger_level=logging.ERROR)
+    except KeyboardInterrupt:
+        logger.info("bot_stopped_by_keyboard")
+    finally:
+        _stop_main()
 
 
 if __name__ == "__main__":
